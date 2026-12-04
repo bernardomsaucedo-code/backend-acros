@@ -8974,7 +8974,7 @@ async function candidatosDuplicado(conn, clienteIds) {
 //   servicios y años en curso, o en otra propuesta pendiente (que el asesor
 //   puede retirar en el mismo paso).
 // ================================================================
-const VERSION_ACROS = '2026-12-04.1';
+const VERSION_ACROS = '2026-12-04.2';
 app.get('/api/version', (req, res) => res.json({ servidor: VERSION_ACROS }));
 
 // --- Alta heredada ---
@@ -11002,9 +11002,15 @@ const COMP_ANCHO = 1200, COMP_ALTO = 630;
 async function imagenCompartir(clave) {
   try { const [f] = await pool.execute('SELECT imagen FROM compartir_imagenes WHERE clave = ?', [clave]); return f.length ? f[0].imagen : null; } catch (e) { return null; }
 }
-function metasCompartir(imagen, alt) {
-  if (!/^[a-f0-9]{32}$/.test(String(imagen || ''))) return '<meta property="og:site_name" content="Acros"><meta name="twitter:card" content="summary">';
-  const url = ESC_HTML(artUrlBase() + '/articulos/img/' + imagen + '.jpg');
+// 04/12 (Bernardo, por Acros 8): mientras una pregunta, artículo o guía no tenga su imagen dibujada, y siempre en los índices,
+// va la imagen de la marca de su sección (web/marca/compartir/, la sirve Pages). Antes no se ponía og:image y LinkedIn cogía
+// la primera imagen de la página: en las preguntas, la foto de quien responde.
+const COMP_MARCA = { articulo: ['articulos', 'Acros: artículos de fiscalidad cripto'], guia: ['guias', 'Acros: guías por exchange para tu renta cripto'], preguntas: ['preguntas', 'Acros: preguntas sobre cripto e impuestos'] };
+function metasCompartir(imagen, alt, actual) {
+  const dibujada = /^[a-f0-9]{32}$/.test(String(imagen || ''));
+  if (!dibujada && !COMP_MARCA[actual]) return '<meta property="og:site_name" content="Acros"><meta name="twitter:card" content="summary">';
+  const url = ESC_HTML(artUrlBase() + (dibujada ? '/articulos/img/' + imagen + '.jpg' : '/marca/compartir/' + COMP_MARCA[actual][0] + '.jpg'));
+  if (!dibujada) alt = COMP_MARCA[actual][1];
   return '<meta property="og:site_name" content="Acros"><meta property="og:image" content="' + url + '"><meta property="og:image:secure_url" content="' + url + '"><meta property="og:image:type" content="image/jpeg">' +
     '<meta property="og:image:width" content="' + COMP_ANCHO + '"><meta property="og:image:height" content="' + COMP_ALTO + '">' + (alt ? '<meta property="og:image:alt" content="' + ESC_HTML(String(alt).slice(0, 300)) + '">' : '') +
     '<meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="' + url + '">';
@@ -11024,7 +11030,7 @@ function marco({ titulo, descripcion, canonico, cuerpo, jsonld, md, actual, prev
     '<title>' + ESC_HTML(titulo) + '</title><meta name="description" content="' + ESC_HTML(descripcion || '') + '">' +
     (previa ? '<meta name="robots" content="noindex">' : '<link rel="canonical" href="' + ESC_HTML(base + canonico) + '">') +
     (md ? '<link rel="alternate" type="text/markdown" href="' + ESC_HTML(md) + '">' : '') +
-    '<meta property="og:type" content="article"><meta property="og:title" content="' + ESC_HTML(titulo) + '"><meta property="og:description" content="' + ESC_HTML(descripcion || '') + '"><meta property="og:url" content="' + ESC_HTML(base + canonico) + '"><meta property="og:locale" content="es_ES">' + (previa ? '' : metasCompartir(compartir, titulo)) +
+    '<meta property="og:type" content="article"><meta property="og:title" content="' + ESC_HTML(titulo) + '"><meta property="og:description" content="' + ESC_HTML(descripcion || '') + '"><meta property="og:url" content="' + ESC_HTML(base + canonico) + '"><meta property="og:locale" content="es_ES">' + (previa ? '' : metasCompartir(compartir, titulo, actual)) +
     '<link rel="icon" href="/favicon.ico" sizes="32x32"><link rel="icon" href="/marca/favicon.svg" type="image/svg+xml">' +
     '<script>try{if(localStorage.getItem("acros_tema")==="oscuro")document.documentElement.dataset.tema="oscuro"}catch(e){}</script>' +
     '<link rel="stylesheet" href="/acros_marca.css?v=20261008"><style>' + ART_CSS + '</style>' +
@@ -11115,7 +11121,7 @@ async function htmlPaginaArticulo(tipo, slug, d, autor, fechas, previa) {
   const resumen = d.resumen.length ? '<section class="ar-resumen" aria-labelledby="en-pocas"><h2 id="en-pocas">En pocas palabras</h2><ul>' + d.resumen.map(x => '<li>' + artInline(x) + '</li>').join('') + '</ul></section>' : '';
   // 04/12 (Bernardo, opción C): la portada va justo después de la firma, antes de «En pocas palabras»
   const portada = d.portada ? '<figure><img src="/articulos/img/' + d.portada + '" alt="' + ESC_HTML(d.portada_alt) + '"></figure>' : '';
-  const ficha = autor ? '<section class="ar-ficha">' + foto.replace('<img ', '<img style="width:64px;height:64px;border-radius:50%;object-fit:cover" ') + '<div style="display:flex;flex-direction:column;gap:4px"><strong style="color:var(--titular)">' + ESC_HTML(autor.nombre) + '</strong><span style="font-size:14px">' + ESC_HTML(autor.puesto) + '</span>' + (autor.bio ? '<p style="margin:0;font-size:15px">' + ESC_HTML(autor.bio) + '</p>' : '') + '</div></section>' : '<section class="ar-ficha">' + foto + '<div style="display:flex;flex-direction:column;gap:4px"><strong style="color:var(--titular)">Acros</strong><p style="margin:0;font-size:15px">' + ESC_HTML(ACROS_ORG_DESC) + '</p></div></section>';   // 03/12: firma la casa sin persona: ficha de Acros, con su logo
+  const ficha = autor ? '<section class="ar-ficha">' + foto.replace('<img ', '<img style="width:64px;height:64px;border-radius:50%;object-fit:cover" ') + '<div style="display:flex;flex-direction:column;gap:4px"><strong style="color:var(--titular)">' + ESC_HTML(autor.nombre) + '</strong><span style="font-size:14px">' + ESC_HTML(autor.puesto) + '</span>' + (autor.bio ? '<p style="margin:0;font-size:15px">' + ESC_HTML(autor.bio) + '</p>' : '') + '</div></section>' : '<section class="ar-ficha">' + foto + '<div style="display:flex;flex-direction:column;gap:4px"><strong style="color:var(--titular)">Acros</strong><p style="margin:0;font-size:15px">' + ESC_HTML(await descAcros()) + '</p></div></section>';   // 03/12: firma la casa sin persona: ficha de Acros, con su logo
   const otros = enlaces.filter(e => e.tipo === tipo && e.slug !== slug).slice(0, 3);
   const sigue = otros.length ? '<section class="ar-sigue"><h2 style="margin:0 0 8px;font-size:17px;color:var(--titular)">Sigue leyendo</h2><div>' + otros.map(e => '<a href="' + ART_RUTA[e.tipo] + '/' + e.slug + '">' + ESC_HTML(e.d.titulo) + '</a>').join('') + '</div></section>' : '';
   const franja = '<section class="ar-franja"><span>¿Cuánto pagarías tú si el año acabara hoy?</span><span style="display:flex;flex-wrap:wrap;gap:8px"><a class="ar-btn claro" href="/simulador' + (tipo === 'guia' && d.exchange ? '?exchange=' + encodeURIComponent(d.exchange) : '') + '">Probar SimulAcros</a><a class="ar-btn nar" href="/empieza-aqui">Hablar con un asesor</a></span></section>';
@@ -11190,7 +11196,7 @@ async function htmlIndice(tipo, q) {
       (lista.length ? '<div class="ar-guias" style="margin-top:8px"><div class="fila">' + lista.map(g => '<a class="g" href="/guias/' + g.slug + '">' + (imgLogo(logos[g.slug], 56) || '') + '<span>' + ESC_HTML(g.d.exchange || g.d.titulo) + '</span></a>').join('') + '</div></div>' : '<p>Muy pronto publicaremos aquí las primeras guías.</p>') +
       '<section class="ar-franja"><span>¿Ya tienes tus archivos?</span><span style="display:flex;flex-wrap:wrap;gap:8px"><a class="ar-btn claro" href="/simulador">Probar SimulAcros</a><a class="ar-btn nar" href="/empieza-aqui">Hablar con un asesor</a></span></section>';
     const jsonldG = [{ '@context': 'https://schema.org', '@type': 'CollectionPage', name: 'Guías por exchange', url: artUrlBase() + base, inLanguage: 'es-ES', hasPart: lista.slice(0, 50).map(e => ({ '@type': 'Article', headline: e.d.titulo, url: artUrlBase() + base + '/' + e.slug })) }];
-    return marco({ compartir: await imagenCompartir('indice:guias'), titulo: 'Guías por exchange: qué archivo descargar para tu renta | Acros', descripcion: 'Paso a paso, con vídeo, para descargar el historial correcto de cada exchange y declarar tus criptomonedas en España.', canonico: base, cuerpo: cuerpoG, jsonld: jsonldG, actual: tipo });
+    return marco({ compartir: null, titulo: 'Guías por exchange: qué archivo descargar para tu renta | Acros', descripcion: 'Paso a paso, con vídeo, para descargar el historial correcto de cada exchange y declarar tus criptomonedas en España.', canonico: base, cuerpo: cuerpoG, jsonld: jsonldG, actual: tipo });
   }
   const destacado = !publico && !tema && lista.length ? lista[0] : null;
   const resto = destacado ? lista.slice(1) : lista;
@@ -11204,7 +11210,7 @@ async function htmlIndice(tipo, q) {
     (tarjetas ? '<div class="ar-rejilla">' + tarjetas + '</div>' : (destacado ? '' : '<p>' + (todos.length ? 'No hay nada con ese filtro todavía.' : 'Muy pronto publicaremos aquí los primeros artículos.') + '</p>')) +
     '<section class="ar-franja"><span>¿Cuánto pagarías tú si el año acabara hoy?</span><span style="display:flex;flex-wrap:wrap;gap:8px"><a class="ar-btn claro" href="/simulador">Probar SimulAcros</a><a class="ar-btn nar" href="/empieza-aqui">Hablar con un asesor</a></span></section>';
   const jsonld = [{ '@context': 'https://schema.org', '@type': 'CollectionPage', name: titulo, url: artUrlBase() + base, inLanguage: 'es-ES', hasPart: lista.slice(0, 50).map(e => ({ '@type': 'Article', headline: e.d.titulo, url: artUrlBase() + base + '/' + e.slug })) }];
-  return marco({ compartir: await imagenCompartir('indice:articulos'), titulo: titulo + ' | Acros', descripcion: entr, canonico: base + (publico || tema ? '?' + (publico ? 'publico=' + encodeURIComponent(publico) : 'tema=' + encodeURIComponent(tema)) : ''), cuerpo, jsonld, actual: tipo });
+  return marco({ compartir: null, titulo: titulo + ' | Acros', descripcion: entr, canonico: base + (publico || tema ? '?' + (publico ? 'publico=' + encodeURIComponent(publico) : 'tema=' + encodeURIComponent(tema)) : ''), cuerpo, jsonld, actual: tipo });
 }
 const htmlNoEncontrado = tipo => marco({ titulo: 'No encontrado | Acros', descripcion: '', canonico: ART_RUTA[tipo], cuerpo: '<h1 class="ar-h1">Esta página no existe</h1><p>Puede que se haya movido. <a href="' + ART_RUTA[tipo] + '">Ver todos ' + (tipo === 'guia' ? 'las guías' : 'los artículos') + '</a>.</p>', actual: tipo, previa: true });
 
@@ -11324,7 +11330,7 @@ app.get('/api/admin/articulos', requiereSesionAsesor, async (req, res) => {
   const [[c]] = await pool.query("SELECT COUNT(*) n FROM articulos_comentarios WHERE estado = 'pendiente'");
   const [[pq]] = await pool.query("SELECT SUM(estado = 'nueva') nuevas, SUM(estado = 'respondida') respondidas FROM preguntas");
   res.json({ articulos: f.map(x => artFila(x, false)), es_admin: !!req.asesor.esAdmin, yo: req.asesor.id, publicos: ART_PUBLICOS, temas: await temasArticulos(), comentarios_pendientes: c.n,
-    firmantes: await firmantes(), firma_defecto: await firmaPorDefecto(), preguntas_nuevas: Number(pq.nuevas) || 0, preguntas_por_publicar: Number(pq.respondidas) || 0 });
+    firmantes: await firmantes(), firma_defecto: await firmaPorDefecto(), desc_acros: await descAcros(), desc_acros_defecto: ACROS_DESC_VISIBLE, preguntas_nuevas: Number(pq.nuevas) || 0, preguntas_por_publicar: Number(pq.respondidas) || 0 });
 });
 app.post('/api/admin/articulos', requiereSesionAsesor, async (req, res) => {
   const b = req.body || {}, plantilla = ART_PLANTILLAS.includes(b.plantilla) ? b.plantilla : '';
@@ -11519,13 +11525,9 @@ app.delete('/api/admin/articulos-comentarios/:id(\\d+)', requiereSesionAsesor, a
 });
 
 // ---------------- 03/12: imágenes para compartir. El servidor dice qué hay que dibujar; el panel lo dibuja y lo sube.
-const COMP_INDICES = [
-  { clave: 'indice:preguntas', etiqueta: 'Preguntas y respuestas', titulo: 'Tus dudas sobre criptos e impuestos, respondidas por asesores', pie: 'acrosfi.es/preguntas', cta: '¡Pregúntanos tus dudas!' },
-  { clave: 'indice:articulos', etiqueta: 'Artículos', titulo: 'Fiscalidad de las criptomonedas, explicada por asesores', pie: 'acrosfi.es/articulos', cta: 'Leer los artículos' },
-  { clave: 'indice:guias', etiqueta: 'Guías por exchange', titulo: 'Qué archivo descargar de tu exchange para la renta', pie: 'acrosfi.es/guias', cta: 'Ver las guías' },
-];
+// 04/12 (Bernardo): los índices llevan la imagen de la marca (web/marca/compartir/); el panel ya no les dibuja tarjeta.
 async function compartirQueDibujar() {
-  const l = COMP_INDICES.map(x => ({ ...x, v: 2 }));
+  const l = [];
   const [pq] = await pool.query("SELECT id, titulo FROM preguntas WHERE estado = 'publicada'");
   pq.forEach(x => l.push({ clave: 'pregunta:' + x.id, etiqueta: 'Preguntas y respuestas', titulo: x.titulo, pie: 'acrosfi.es/preguntas', cta: '¡Pregúntanos tus dudas!', v: 2 }));
   for (const e of await enlacesPublicadosConId()) {
@@ -11645,6 +11647,13 @@ app.put('/api/admin/articulos-temas', requiereSesionAsesor, async (req, res) => 
 });
 app.put('/api/admin/articulos-ajustes', requiereSesionAsesor, async (req, res) => {
   if (!req.asesor.esAdmin) return res.status(403).json({ error: 'Solo un administrador' });
+  // 04/12: la descripción de Acros que se ve (vacía: vuelve la de partida)
+  if (typeof (req.body || {}).desc_acros === 'string') {
+    const t = limpiarDescAcros(req.body.desc_acros);
+    if (t) await pool.execute("INSERT INTO ajustes (clave, valor) VALUES ('articulos_desc_acros', ?) ON DUPLICATE KEY UPDATE valor = VALUES(valor)", [t]);
+    else await pool.execute("DELETE FROM ajustes WHERE clave = 'articulos_desc_acros'");
+    return res.json({ ok: true, desc_acros: await descAcros() });
+  }
   const id = Number((req.body || {}).firma_defecto) || 0;
   if (id) { const [a] = await pool.execute('SELECT id FROM asesores WHERE id = ? AND activo = 1', [id]); if (!a.length) return res.status(400).json({ error: 'Esa persona no está en el equipo' }); }
   await pool.execute("INSERT INTO ajustes (clave, valor) VALUES ('articulos_firma', ?) ON DUPLICATE KEY UPDATE valor = VALUES(valor)", [String(id)]);
@@ -12080,13 +12089,22 @@ async function htmlIndicePreguntas(q) {
   // e IA en la descripción, en estos datos estructurados y en /preguntas.md. Nada de texto oculto en la página.
   const jsonld = [{ '@context': 'https://schema.org', '@type': 'CollectionPage', name: 'Preguntas y respuestas sobre criptomonedas e impuestos', description: PREG_DESCRIPCION, url: base + '/preguntas', inLanguage: 'es-ES',
     about: PREG_SOBRE.map(name => ({ '@type': 'Thing', name })), publisher: { '@type': 'Organization', name: 'Acros', url: base, description: ACROS_ORG_DESC, knowsAbout: PREG_SOBRE }, hasPart: f.slice(0, 50).map(x => ({ '@type': 'QAPage', name: x.titulo, url: base + '/preguntas/' + x.slug })) }];
-  return marco({ compartir: await imagenCompartir('indice:preguntas'), titulo: 'Preguntas y respuestas sobre criptomonedas e impuestos | Acros', descripcion: PREG_META, canonico: '/preguntas' + (tema ? '?tema=' + encodeURIComponent(tema) : ''), cuerpo: '<style>' + PREG_CSS + '</style>' + cuerpo, jsonld, md: '/preguntas.md', actual: 'preguntas' });
+  return marco({ compartir: null, titulo: 'Preguntas y respuestas sobre criptomonedas e impuestos | Acros', descripcion: PREG_META, canonico: '/preguntas' + (tema ? '?tema=' + encodeURIComponent(tema) : ''), cuerpo: '<style>' + PREG_CSS + '</style>' + cuerpo, jsonld, md: '/preguntas.md', actual: 'preguntas' });
 }
 const PREG_DESCRIPCION = 'Preguntas reales sobre criptomonedas e impuestos en España (renta, modelo 721, staking, DeFi, exchanges, residencia fiscal), respondidas por los asesores de Acros, asesoría fiscal especializada en cripto con economista colegiado en el Colegio de Economistas de Madrid.';
 // Lo que enseña Google debajo del título (unos 150 caracteres): palabras clave y quién responde, en tono natural
 const PREG_META = 'Dudas reales sobre criptomonedas e impuestos en España: renta, modelo 721, staking, DeFi y residencia fiscal. Las responden los asesores de Acros.';
 // 20/11 (Vikn): colegiado en el Colegio de Economistas de Madrid. Solo el colegio; el número no se publica en ningún sitio.
 const ACROS_ORG_DESC = 'Asesoría fiscal especializada en criptomonedas, con economista colegiado en el Colegio de Economistas de Madrid.';
+// 04/12 (Bernardo, por Acros 8): la descripción de Acros que SE VE (ficha del final de lo que firma Acros) la cambia un
+// administrador en «Artículos y guías» (ajustes.articulos_desc_acros). El economista colegiado no va a la vista («reclamo
+// pobre»): se queda en ACROS_ORG_DESC, para los datos estructurados y las versiones .md que leen Google y las IA.
+const ACROS_DESC_VISIBLE = 'Asesoría fiscal de criptomonedas: renta, informes de pérdidas y ganancias, modelo 721 y requerimientos de Hacienda.';
+const limpiarDescAcros = t => artTxt(t, 200).replace(/[<>"]/g, '').replace(/\s+/g, ' ').trim();
+async function descAcros() {
+  try { const [f] = await pool.execute("SELECT valor FROM ajustes WHERE clave = 'articulos_desc_acros'"); const t = f.length ? limpiarDescAcros(f[0].valor) : ''; if (t) return t; } catch (e) {}
+  return ACROS_DESC_VISIBLE;
+}
 const PREG_SOBRE = ['Fiscalidad de las criptomonedas en España', 'IRPF y criptomonedas', 'Modelo 721', 'Staking', 'DeFi', 'Exchanges de criptomonedas', 'Residencia fiscal'];
 async function mdIndicePreguntas() {
   const [f] = await pool.execute("SELECT slug, titulo, respuesta, tema, subtema FROM preguntas WHERE estado = 'publicada' ORDER BY tema, publicado_en DESC LIMIT 500");
