@@ -1,6 +1,6 @@
 {
-  "version": "0.4",
-  "fecha_version": "2026-11-20",
+  "version": "0.5",
+  "fecha_version": "2026-12-03",
   "temas_validos": [
     "permuta",
     "venta_euros",
@@ -16,6 +16,7 @@
     "compensacion_perdidas",
     "gastos_comisiones",
     "capital_mobiliario",
+    "recompra_perdidas",
     "renta_ahorro",
     "renta_general",
     "imputacion_temporal",
@@ -1306,6 +1307,59 @@
       "pendientes": [
         "Órgano: SG de Impuestos sobre el Consumo",
         "No trata el IRPF del minero (rendimiento de actividad, base general, gastos)"
+      ]
+    },
+    {
+      "id": "BOE-LIRPF-33-5",
+      "referencia": "LIRPF art. 33.5",
+      "organismo": "BOE",
+      "tipo": "norma",
+      "vinculante": true,
+      "ambito": "IRPF",
+      "fecha": "[PENDIENTE] fecha de la redacción vigente no anotada; texto consolidado consultado el 23/11/2026",
+      "temas": [
+        "recompra_perdidas",
+        "compensacion_perdidas",
+        "ganancia_perdida"
+      ],
+      "pregunta": "¿Qué pérdidas patrimoniales no se computan, y en particular cuándo se aplaza una pérdida por recompra?",
+      "criterio": "No se computan, entre otras, las pérdidas no justificadas, las debidas al consumo, a transmisiones lucrativas inter vivos o liberalidades y las del juego que excedan de las ganancias del juego. La letra e) aplaza la pérdida de transmitir un elemento patrimonial si el transmitente vuelve a adquirirlo dentro del año siguiente, y la integra cuando se transmita después; las letras f) y g) hacen lo mismo con valores homogéneos (dos meses antes o después si cotizan; un año antes o después si no). La norma solo afecta a pérdidas: una ganancia con recompra posterior tributa normalmente.",
+      "normas_citadas": [
+        "LIRPF art. 33.5 a) a g)"
+      ],
+      "enlace_oficial": "https://www.boe.es/buscar/act.php?id=BOE-A-2006-20764",
+      "vigencia": "Vigente según el texto consolidado del BOE consultado el 23/11/2026",
+      "texto_completo_comprobado": true,
+      "fuente_consultada": "Texto consolidado de la Ley 35/2006 en boe.es, consultado el 23/11/2026 (letras e), f) y g) contrastadas en dos lecturas)",
+      "pendientes": [
+        "Ninguna consulta vinculante leída aplica la letra e) a criptomonedas: aplicarla a la recompra de la misma criptomoneda es criterio prudente, no doctrina confirmada",
+        "Las letras f) y g) son para valores; según V0525-25 las criptomonedas no son valores homogéneos del art. 8 RIRPF"
+      ]
+    },
+    {
+      "id": "AEAT-MPR-PERDIDAS-NO-COMPUTABLES",
+      "referencia": "Manual práctico de Renta 2025, cap. 11, «Pérdidas patrimoniales que no se computan fiscalmente como tales», apartado E",
+      "organismo": "AEAT",
+      "tipo": "manual",
+      "vinculante": false,
+      "ambito": "IRPF",
+      "fecha": "[PENDIENTE] fecha de actualización de la página no anotada; consultada el 23/11/2026",
+      "temas": [
+        "recompra_perdidas",
+        "compensacion_perdidas"
+      ],
+      "pregunta": "¿Qué plazos de recompra impiden integrar una pérdida y cuándo se integra después?",
+      "criterio": "Los plazos son dos meses antes o después para valores cotizados, un año antes o después para valores no cotizados y un año después de la transmisión para otros elementos patrimoniales, en cuyo caso lo recomprado debe ser el mismo elemento. La pérdida se declara y cuantifica en el año en que se produce, pero se integra cuando se transmite el elemento recomprado (o, en valores, a medida que se transmiten los que quedan). La página no menciona las criptomonedas.",
+      "normas_citadas": [
+        "LIRPF art. 33.5",
+        "LIRPF art. 37.2"
+      ],
+      "enlace_oficial": "https://sede.agenciatributaria.gob.es/Sede/ayuda/manuales-videos-folletos/manuales-practicos/irpf-2025/c11-ganancias-perdidas-patrimoniales/ganancias-perdidas-patrimoniales-que-no-bi/perdidas-patrimoniales-que-no-se-tales.html",
+      "vigencia": "[PENDIENTE] comprobar si hay edición posterior del manual",
+      "texto_completo_comprobado": true,
+      "fuente_consultada": "Página de la sede de la AEAT, consultada el 23/11/2026",
+      "pendientes": [
+        "Comprobar en Renta Web (casilla 1804, monedas virtuales) si existe un campo de recompra para criptomonedas: lo afirman webs de terceros, sin confirmar"
       ]
     }
   ]

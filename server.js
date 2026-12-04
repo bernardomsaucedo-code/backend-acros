@@ -8974,7 +8974,7 @@ async function candidatosDuplicado(conn, clienteIds) {
 //   servicios y años en curso, o en otra propuesta pendiente (que el asesor
 //   puede retirar en el mismo paso).
 // ================================================================
-const VERSION_ACROS = '2026-12-03.1';
+const VERSION_ACROS = '2026-12-04.1';
 app.get('/api/version', (req, res) => res.json({ servidor: VERSION_ACROS }));
 
 // --- Alta heredada ---
@@ -10552,7 +10552,14 @@ app.get('/api/admin/simulacros/metricas', requiereSesionAsesor, requiereRol('jef
 // ================================================================
 const ART_TIPOS = ['articulo', 'guia'];
 const ART_PUBLICOS = ['Particulares', 'Gestorías y asesorías', 'Empresas'];
-const ART_TEMAS = ['Renta', 'Modelo 721', 'Exchanges', 'Pérdidas', 'Staking y DeFi', 'Herencias y donaciones', 'Inspecciones', 'Empresas'];
+// 03/12 (Vikn, por Acros 12): los temas de los artículos los cambia un administrador en el panel (ajustes.articulos_temas).
+// Esta es la lista de partida, con «Seguridad» añadido.
+const ART_TEMAS = ['Renta', 'Modelo 721', 'Exchanges', 'Pérdidas', 'Staking y DeFi', 'Herencias y donaciones', 'Inspecciones', 'Empresas', 'Seguridad'];
+const limpiarTemasArticulos = l => [...new Set((Array.isArray(l) ? l : []).map(x => artTxt(x, 40).replace(/[<>"]/g, '').replace(/\s+/g, ' ')).filter(Boolean))].slice(0, 20);
+async function temasArticulos() {
+  try { const [f] = await pool.execute("SELECT valor FROM ajustes WHERE clave = 'articulos_temas'"); const l = f.length ? limpiarTemasArticulos(JSON.parse(f[0].valor || '[]')) : []; if (l.length) return l; } catch (e) {}
+  return ART_TEMAS;
+}
 const ART_MAX_BLOQUES = 400, ART_MAX_TEXTO = 20000, ART_MAX_IMAGEN = 900 * 1024;
 const ART_RUTA = { articulo: '/articulos', guia: '/guias' };
 // 17/11: plantillas de «¿Qué vas a escribir?» (Vikn). Cada bloque lleva su pista; los títulos de sección ya van escritos.
@@ -10689,6 +10696,13 @@ async function prepararArticulos() {
     publicado_en DATETIME NULL, actualizado_en DATETIME NULL,
     UNIQUE KEY uq_preguntas_slug (slug), INDEX idx_preguntas_estado (estado)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  // 03/12: imágenes para compartir (una por pregunta, artículo, guía e índice). «texto» es lo que se dibujó, para saber si ha cambiado.
+  await pool.query(`CREATE TABLE IF NOT EXISTS compartir_imagenes (
+    clave VARCHAR(80) PRIMARY KEY,
+    imagen CHAR(32) NOT NULL,
+    texto VARCHAR(1000) NOT NULL,
+    actualizado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
   // 20/11: columna «subtema» para tablas creadas antes
   const [colSub] = await pool.query("SELECT COUNT(*) n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'preguntas' AND COLUMN_NAME = 'subtema'");
   if (!colSub[0].n) await pool.query('ALTER TABLE preguntas ADD COLUMN subtema VARCHAR(60) NULL AFTER tema');
@@ -10775,7 +10789,7 @@ function limpiarBorrador(b, tipo) {
     descripcion: artTxt(b.descripcion, 200),
     resumen: (Array.isArray(b.resumen) ? b.resumen : []).map(x => artTxt(x, 300)).filter(Boolean).slice(0, 6),
     publico: (Array.isArray(b.publico) ? b.publico : []).filter(x => ART_PUBLICOS.includes(x)),
-    tema: ART_TEMAS.includes(b.tema) ? b.tema : '',
+    tema: artTxt(b.tema, 40).replace(/[<>"]/g, '').replace(/\s+/g, ' '),
     portada: /^[a-f0-9]{32}$/.test(String(b.portada || '')) ? String(b.portada) : '',
     portada_alt: artTxt(b.portada_alt, 300),
     cuerpo: (Array.isArray(b.cuerpo) ? b.cuerpo : []).slice(0, ART_MAX_BLOQUES).map(limpiarBloque).filter(Boolean),
@@ -10862,9 +10876,17 @@ const imgLogo = (l, tam) => l ? '<img src="' + ESC_HTML(l.url) + '" alt="" width
 // ---------------- Montaje de las páginas
 const ART_CSS = `
 button,input,select,textarea{font-family:inherit}
+/* 03/12 (Bernardo): en oscuro, solo tonos de grafito y naranjas; el verde se queda para el modo claro.
+   Dentro del contenido (no en la cabecera ni el pie, que son de Acros 8), «tinta» pasa al color de los titulares y «verde» al naranja. */
+html[data-tema="oscuro"] .ar-main{--tinta:var(--titular);--verde:var(--acento)}
+html[data-tema="oscuro"] .ar-pill.dest{color:var(--titular);border-color:var(--suave)}
+html[data-tema="oscuro"] .ar-franja{background:var(--panel);border-color:var(--linea)}
+html[data-tema="oscuro"] .ar-rec.verde{background:var(--panel);border:1px solid var(--linea);color:var(--suave)}html[data-tema="oscuro"] .ar-rec.verde strong{color:var(--titular)}
+html[data-tema="oscuro"] .pq-caja .pq-enviar{border-color:var(--acento);background:color-mix(in srgb,#BD561B calc(var(--p,1) * 100%),var(--panel));color:#fff}html[data-tema="oscuro"] .pq-caja.claro .pq-enviar{color:var(--titular)}
+html[data-tema="oscuro"] .pq-caja textarea:focus{box-shadow:none}
 :root{--fondo:#FBF8F2;--panel:#FFFFFF;--linea:#E6DCCD;--circulo:#F1E6D8;--titular:#23402F;--tinta:#335C47;--suave:#423F3A;--acento:#A84C18;--verde:#2E7A4E;--f-display:'IBM Plex Serif',Georgia,serif;--f-cuerpo:'IBM Plex Sans',-apple-system,'Segoe UI',sans-serif}
-html[data-tema="oscuro"]{--fondo:#24221F;--panel:#2E2B27;--linea:#47423B;--circulo:#3A3631;--titular:#F2EDE4;--tinta:#C9D8CC;--suave:#D8D2C8;--acento:#E9A87C;--verde:#8FCBA3}
-*{box-sizing:border-box}body{margin:0;background:var(--fondo);color:var(--suave);font-family:var(--f-cuerpo);font-size:17px;line-height:1.65}
+/* 03/12 (Acros 8): el modo oscuro lo ponen acros_marca.css y acros_apariencia.js, como en el resto de la web */
+*{box-sizing:border-box}body{margin:0;background:var(--fondo);color:var(--suave);font-family:var(--f-cuerpo);font-size:16px;line-height:1.65}
 a{color:var(--acento)}img{max-width:100%;height:auto}
 .ar-cab{background:var(--circulo);border-bottom:1px solid var(--linea)}
 .ar-cab-in{max-width:1200px;margin:0 auto;padding:12px 24px;display:flex;flex-wrap:wrap;gap:12px 24px;align-items:center;justify-content:space-between}
@@ -10874,17 +10896,22 @@ a{color:var(--acento)}img{max-width:100%;height:auto}
 .ar-nav a.ar-cta{display:inline-flex;align-items:center;min-height:44px;padding:0 18px;border-radius:14px;background:var(--tinta);color:var(--fondo);border:none}
 .ar-main{max-width:1200px;margin:0 auto;padding:32px 24px 64px}
 .ar-ruta{font-size:14px;margin-bottom:16px}.ar-ruta a{text-decoration:none}
-.ar-pills{display:flex;flex-wrap:wrap;gap:6px}.ar-pill{font-size:12px;font-weight:600;padding:4px 10px;border-radius:12px;background:#E7F0EA;color:#23402F;text-decoration:none}
-.ar-pill.tema{background:var(--circulo);color:var(--suave)}
-.ar-pill.opinion{background:#F9E3D3;color:#8E3E12}
-h1.ar-h1{font-family:var(--f-display);font-weight:600;font-size:clamp(30px,4.4vw,46px);line-height:1.12;color:var(--titular);margin:12px 0}
-.ar-entr{font-size:19px;line-height:1.6;margin:0 0 16px;max-width:820px}
+/* 03/12 (Vikn): pastillas que se vean lo justo, en claro y en oscuro: solo un borde fino y el texto */
+.ar-pills{display:flex;flex-wrap:wrap;gap:6px}.ar-pill{font-size:11.5px;font-weight:600;line-height:1.5;padding:1px 9px;border-radius:10px;background:transparent;border:1px solid var(--linea);color:var(--suave);text-decoration:none}
+.ar-pill.tema{color:var(--suave)}
+.ar-pill.opinion{color:var(--acento);border-color:color-mix(in srgb,var(--acento) 40%,var(--linea))}
+.ar-pill.dest{color:var(--verde);border-color:color-mix(in srgb,var(--verde) 45%,var(--linea))}
+h1.ar-h1{font-family:var(--f-display);font-weight:600;font-size:clamp(26px,3vw,36px);line-height:1.15;color:var(--titular);margin:10px 0}
+.ar-entr{font-size:17px;line-height:1.6;margin:0 0 14px;max-width:760px}
 .ar-autor{display:flex;align-items:center;gap:12px;font-size:14px}.ar-autor img,.ar-autor .sin{width:44px;height:44px;border-radius:50%;object-fit:cover;background:var(--circulo);flex-shrink:0}
+.sin.con-logo{display:flex;align-items:center;justify-content:center;padding:10px 9px 11px}.sin.con-logo svg{width:100%;height:100%;fill:var(--acento)}
+.ar-ficha .sin{width:64px;height:64px;border-radius:50%;background:var(--circulo);flex-shrink:0}.ar-ficha .sin.con-logo{padding:15px 13px 16px}
 .ar-dos{display:flex;flex-wrap:wrap;gap:48px;align-items:flex-start;margin-top:28px}
 .ar-cuerpo{flex:999 1 560px;min-width:0;max-width:760px;display:flex;flex-direction:column;gap:16px}
-.ar-col{flex:1 1 260px;min-width:0;max-width:320px;position:sticky;top:24px;display:flex;flex-direction:column;gap:16px}
-.ar-cuerpo h2{font-family:var(--f-display);font-weight:600;font-size:28px;line-height:1.25;color:var(--titular);margin:12px 0 0;scroll-margin-top:16px}
-.ar-cuerpo h3{font-size:20px;color:var(--titular);margin:8px 0 0}
+/* 03/12 (Bernardo): la columna fija y los saltos del índice quedan por debajo de la cabecera, con aire */
+.ar-col{flex:1 1 260px;min-width:0;max-width:320px;position:sticky;top:92px;display:flex;flex-direction:column;gap:16px}
+.ar-cuerpo h2{font-family:var(--f-display);font-weight:600;font-size:24px;line-height:1.25;color:var(--titular);margin:12px 0 0;scroll-margin-top:92px}
+.ar-cuerpo h3{font-size:18px;color:var(--titular);margin:8px 0 0}
 .ar-cuerpo p{margin:0}.ar-cuerpo ul,.ar-cuerpo ol{margin:0;padding-left:22px}
 .ar-cuerpo blockquote{margin:0;padding:4px 0 4px 18px;border-left:3px solid var(--linea);font-style:italic}
 .ar-resumen{border-top:1px solid var(--linea);border-bottom:1px solid var(--linea);padding:14px 0}
@@ -10899,7 +10926,7 @@ figure{margin:0}figcaption{font-size:13px;margin-top:6px}
 .ar-rec.achatado{flex-wrap:wrap;align-items:center;justify-content:space-between}.ar-rec.cuadrado{flex-direction:column}
 .ar-rec.verde{background:#23402F;color:#E9E2D6}.ar-rec.verde strong{color:#FBF8F2}
 .ar-rec strong{font-size:17px;color:var(--titular)}.ar-rec .txt{display:flex;flex-direction:column;gap:4px;flex:1 1 260px;font-size:15px;line-height:1.5}
-.ar-btn{display:inline-flex;align-items:center;justify-content:center;min-height:46px;padding:0 18px;border-radius:14px;background:var(--tinta);color:var(--fondo);font-weight:700;text-decoration:none;border:none}
+.ar-btn{display:inline-flex;align-items:center;justify-content:center;min-height:42px;padding:0 16px;border-radius:12px;font-size:15px;background:var(--tinta);color:var(--fondo);font-weight:700;text-decoration:none;border:none}
 .ar-rec.verde .ar-btn{background:#BD561B;color:#fff}
 .ar-indice{background:var(--panel);border:1px solid var(--linea);border-radius:16px;padding:16px 18px;display:flex;flex-direction:column;gap:6px;font-size:15px}
 .ar-indice a{text-decoration:none}
@@ -10911,21 +10938,26 @@ figure{margin:0}figcaption{font-size:13px;margin-top:6px}
 .ar-transc{border:1px solid var(--linea);border-radius:14px;background:var(--panel);padding:2px 18px}.ar-transc summary{min-height:44px;display:flex;align-items:center;font-weight:600;cursor:pointer}
 .ar-sigue{border-top:1px solid var(--linea);padding-top:20px;margin-top:32px}
 .ar-sigue div{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:6px 24px}.ar-sigue a{font-weight:600;padding:6px 0}
-.ar-franja{background:#23402F;border-radius:16px;padding:16px 20px;display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-top:24px}
-.ar-franja span{color:#FBF8F2;font-weight:600}.ar-franja .ar-btn{min-height:44px;font-size:14px}.ar-franja .ar-btn.claro{background:#FBF8F2;color:#23402F}.ar-franja .ar-btn.nar{background:#BD561B;color:#fff}
-.ar-filtros{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}
-.ar-filtros a{min-height:40px;display:inline-flex;align-items:center;padding:0 16px;border-radius:20px;border:1.5px solid var(--tinta);color:var(--tinta);font-size:14px;font-weight:700;text-decoration:none}
-.ar-filtros a[aria-current]{background:var(--tinta);color:var(--fondo)}
-.ar-rejilla{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:20px}
-.ar-tarj{background:var(--panel);border:1px solid var(--linea);border-radius:18px;padding:20px;display:flex;flex-direction:column;gap:10px}
-.ar-tarj h2,.ar-tarj h3{margin:0;font-family:var(--f-display);font-size:21px;line-height:1.3;color:var(--titular)}.ar-tarj h2 a,.ar-tarj h3 a{color:inherit;text-decoration:none}
+/* 03/12 (Vikn): franja más discreta, en verde claro y con contraste (en oscuro, un verde apagado) */
+.ar-franja{background:color-mix(in srgb,var(--verde) 12%,var(--fondo));border:1px solid color-mix(in srgb,var(--verde) 30%,var(--linea));border-radius:12px;padding:14px 18px;display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-top:32px}
+.ar-franja span{color:var(--titular);font-weight:600;font-size:15px}.ar-franja .ar-btn{min-height:38px;font-size:14px}.ar-franja .ar-btn.claro{background:transparent;border:1.5px solid var(--tinta);color:var(--tinta)}.ar-franja .ar-btn.nar{background:#BD561B;color:#fff}
+.ar-filtros{display:flex;flex-wrap:wrap;gap:6px;margin:14px 0 8px}
+.ar-filtros a{min-height:32px;display:inline-flex;align-items:center;padding:0 13px;border-radius:16px;border:1px solid var(--linea);color:var(--suave);font-size:13.5px;font-weight:600;text-decoration:none}
+.ar-filtros a:hover{border-color:var(--tinta);color:var(--tinta)}
+.ar-filtros a[aria-current]{background:var(--tinta);border-color:var(--tinta);color:var(--fondo)}
+.ar-filtros.temas{margin-top:0}.ar-filtros.temas a{min-height:28px;padding:0 10px;border-color:transparent;font-size:13px;font-weight:500}.ar-filtros.temas a[aria-current]{background:var(--circulo);border-color:var(--circulo);color:var(--titular)}
+/* 03/12 (Vikn): los artículos sin bloques; solo una raya fina entre uno y otro */
+.ar-rejilla{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:0 40px}
+.ar-tarj{border-bottom:1px solid var(--linea);padding:20px 0;display:flex;flex-direction:column;gap:8px}
+.ar-tarj h2,.ar-tarj h3{margin:0;font-family:var(--f-display);font-size:19px;line-height:1.3;color:var(--titular)}.ar-tarj h2 a,.ar-tarj h3 a{color:inherit;text-decoration:none}
 .ar-tarj p{margin:0;font-size:15px;line-height:1.55}.ar-tarj small{margin-top:auto;font-size:13px}
 .ar-pie{background:#23402F;color:#E9E2D6}.ar-pie div{max-width:1200px;margin:0 auto;padding:24px;display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;font-size:14px}.ar-pie a{color:#F1C9A8}
 .ar-oculto{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 .ar-guias{display:flex;flex-direction:column;gap:12px;margin:28px 0}.ar-guias div.fila{display:flex;flex-wrap:wrap;gap:10px}
 .ar-guias a.g{display:flex;flex-direction:column;align-items:center;gap:8px;min-width:104px;padding:14px 12px;border-radius:14px;border:1px solid var(--linea);background:var(--panel);text-decoration:none;color:var(--titular);font-weight:700;font-size:14px}
-.ar-destacado{display:flex;flex-direction:column;gap:12px;background:var(--panel);border:1px solid var(--linea);border-radius:22px;padding:28px;margin-bottom:8px}
-.ar-destacado h2{margin:0;font-family:var(--f-display);font-size:clamp(24px,3vw,32px);line-height:1.2;color:var(--titular)}.ar-destacado h2 a{color:inherit;text-decoration:none}
+.ar-destacado{display:flex;flex-direction:column;gap:10px;padding:18px 0 24px;border-top:1px solid var(--linea);border-bottom:1px solid var(--linea);margin:8px 0 0}
+.ar-destacado h2{margin:0;font-family:var(--f-display);font-size:clamp(22px,2.4vw,28px);line-height:1.22;color:var(--titular)}
+.ar-destacado p{max-width:820px}.ar-leer{font-weight:600;font-size:15px;color:var(--acento);text-decoration:none}.ar-leer:hover{text-decoration:underline;text-underline-offset:3px}.ar-destacado h2 a{color:inherit;text-decoration:none}
 .ar-coms{display:flex;flex-direction:column;gap:14px;border-top:1px solid var(--linea);padding-top:20px;margin-top:8px;font-size:15px}
 .ar-coms h2.ar-coms-t{font-family:var(--f-cuerpo);font-size:15px;font-weight:600;color:var(--suave);margin:0}
 .ar-coms ol{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:16px}
@@ -10963,7 +10995,21 @@ html[data-tema="oscuro"] .interruptor-tema-header .icono-sol{opacity:0}html[data
 // 19/11 (Vikn): la cabecera y el pie son los del resto de acrosfi.es (logo, menú, modo oscuro, «Accede a tu área», pie legal)
 const ART_LOGO = '<svg viewBox="10 10 960 767" aria-hidden="true"><g transform="translate(0 787) scale(.1 -.1)"><path d="M4865 7763 c-136 -13 -249 -51 -358 -122 -136 -89 -225 -199 -414 -506 -44 -71 -135 -218 -202 -325 -132 -209 -165 -262 -346 -555 -202 -325 -235 -378 -505 -815 -145 -234 -302 -488 -350 -565 -48 -77 -124 -201 -170 -275 -46 -74 -111 -180 -145 -235 -118 -191 -380 -612 -605 -970 -124 -198 -285 -454 -357 -570 -188 -302 -299 -482 -369 -593 -58 -94 -180 -289 -309 -497 -604 -975 -605 -976 -627 -1103 -24 -140 32 -293 146 -399 75 -71 159 -109 274 -124 51 -6 1565 -9 4432 -7 l4355 3 65 23 c132 48 217 124 276 247 57 118 56 252 -1 382 -20 45 -119 212 -395 663 -42 69 -135 222 -207 340 -72 118 -166 272 -209 342 -44 70 -116 187 -160 260 -170 278 -543 883 -804 1303 -48 77 -154 248 -235 380 -179 290 -420 677 -620 995 -129 205 -447 719 -525 850 -15 25 -62 101 -105 170 -43 69 -175 285 -293 480 -118 195 -277 456 -352 580 -199 329 -205 337 -299 430 -90 90 -168 138 -287 178 -78 27 -215 43 -299 35z m212 -383 c127 -59 126 -56 585 -810 69 -113 161 -261 203 -330 126 -202 224 -361 365 -590 72 -118 160 -260 194 -315 35 -55 130 -207 211 -338 166 -268 160 -242 82 -330 l-42 -48 -160 188 c-219 257 -244 283 -290 304 -104 48 -154 20 -287 -161 -57 -78 -137 -187 -178 -244 -42 -56 -87 -117 -101 -135 l-25 -32 -105 128 c-57 70 -128 160 -158 198 -187 242 -238 284 -324 271 -56 -9 -87 -34 -171 -139 -349 -436 -408 -507 -417 -507 -9 0 -163 197 -376 482 -103 138 -167 178 -256 164 -77 -13 -115 -49 -362 -341 -55 -65 -126 -149 -159 -187 l-59 -69 -24 23 c-40 37 -173 205 -173 218 0 11 128 223 293 485 28 44 92 148 142 230 51 83 140 227 200 320 59 94 186 296 283 450 96 154 185 296 197 315 12 19 54 85 92 145 285 452 336 527 397 583 121 111 280 139 423 72z m-968 -3004 c112 -141 221 -272 241 -290 24 -21 53 -36 79 -41 77 -13 109 13 306 243 358 417 338 396 355 375 8 -10 110 -134 227 -275 233 -281 252 -296 337 -283 53 9 97 55 274 280 73 94 158 200 188 237 l55 68 72 -84 c40 -45 115 -134 167 -197 52 -63 120 -140 151 -171 54 -56 58 -58 108 -58 32 0 65 7 83 18 16 9 73 70 125 135 l96 119 69 -109 c63 -98 474 -761 638 -1028 37 -60 185 -301 330 -535 144 -234 287 -465 318 -515 125 -205 347 -570 532 -875 108 -179 257 -423 330 -543 87 -144 134 -232 137 -256 6 -44 -14 -89 -53 -120 l-27 -21 -4348 0 -4349 0 -38 34 c-34 32 -37 39 -37 88 0 46 7 66 49 139 78 134 486 801 731 1194 34 55 149 240 255 410 106 171 225 362 265 425 40 63 128 203 195 310 67 107 178 283 245 390 67 107 232 371 365 585 133 215 249 400 257 413 19 30 14 34 179 -164 83 -99 146 -167 165 -174 36 -15 132 -9 155 11 9 8 84 95 167 194 82 99 192 231 244 293 l94 112 32 -38 c18 -22 124 -154 236 -296z"/></g></svg>';
 const ART_SOL = '<svg class="icono-sol" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.5"/><path d="M12 2.5v3M12 18.5v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2.5 12h3M18.5 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg>', ART_LUNA = '<svg class="icono-luna" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5a8 8 0 1 1-9-11 6.5 6.5 0 0 0 9 11z"/></svg>';
-function marco({ titulo, descripcion, canonico, cuerpo, jsonld, md, actual, previa }) {
+// 03/12 (Bernardo, por Acros 12): imagen al compartir. Cada pregunta, artículo, guía e índice tiene su imagen de
+// 1.200 × 630 en JPG (tabla compartir_imagenes). La dibuja el panel con la letra de la marca y la sube como cualquier
+// imagen; el servidor solo dice cuáles faltan o han cambiado. Sin imagen todavía, no se pone og:image (nunca una rota).
+const COMP_ANCHO = 1200, COMP_ALTO = 630;
+async function imagenCompartir(clave) {
+  try { const [f] = await pool.execute('SELECT imagen FROM compartir_imagenes WHERE clave = ?', [clave]); return f.length ? f[0].imagen : null; } catch (e) { return null; }
+}
+function metasCompartir(imagen, alt) {
+  if (!/^[a-f0-9]{32}$/.test(String(imagen || ''))) return '<meta property="og:site_name" content="Acros"><meta name="twitter:card" content="summary">';
+  const url = ESC_HTML(artUrlBase() + '/articulos/img/' + imagen + '.jpg');
+  return '<meta property="og:site_name" content="Acros"><meta property="og:image" content="' + url + '"><meta property="og:image:secure_url" content="' + url + '"><meta property="og:image:type" content="image/jpeg">' +
+    '<meta property="og:image:width" content="' + COMP_ANCHO + '"><meta property="og:image:height" content="' + COMP_ALTO + '">' + (alt ? '<meta property="og:image:alt" content="' + ESC_HTML(String(alt).slice(0, 300)) + '">' : '') +
+    '<meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="' + url + '">';
+}
+function marco({ titulo, descripcion, canonico, cuerpo, jsonld, md, actual, previa, compartir }) {
   const base = artUrlBase();
   const enlaces = [['/inicio#servicios', 'Servicios', ''], ['/simulador', 'SimulAcros', ''], ['/articulos', 'Artículos', 'articulo'], ['/guias', 'Guías', 'guia'], ['/preguntas', 'Preguntas', 'preguntas'], ['/inicio#nosotros', 'Nosotros', ''], ['/inicio#contacto', 'Contacto', '']]
     .map(([h, t, k]) => '<a href="' + h + '"' + (k && k === actual ? ' aria-current="page"' : '') + '>' + t + '</a>').join('');
@@ -10978,11 +11024,13 @@ function marco({ titulo, descripcion, canonico, cuerpo, jsonld, md, actual, prev
     '<title>' + ESC_HTML(titulo) + '</title><meta name="description" content="' + ESC_HTML(descripcion || '') + '">' +
     (previa ? '<meta name="robots" content="noindex">' : '<link rel="canonical" href="' + ESC_HTML(base + canonico) + '">') +
     (md ? '<link rel="alternate" type="text/markdown" href="' + ESC_HTML(md) + '">' : '') +
-    '<meta property="og:type" content="article"><meta property="og:title" content="' + ESC_HTML(titulo) + '"><meta property="og:description" content="' + ESC_HTML(descripcion || '') + '"><meta property="og:url" content="' + ESC_HTML(base + canonico) + '"><meta property="og:locale" content="es_ES">' +
+    '<meta property="og:type" content="article"><meta property="og:title" content="' + ESC_HTML(titulo) + '"><meta property="og:description" content="' + ESC_HTML(descripcion || '') + '"><meta property="og:url" content="' + ESC_HTML(base + canonico) + '"><meta property="og:locale" content="es_ES">' + (previa ? '' : metasCompartir(compartir, titulo)) +
     '<link rel="icon" href="/favicon.ico" sizes="32x32"><link rel="icon" href="/marca/favicon.svg" type="image/svg+xml">' +
     '<script>try{if(localStorage.getItem("acros_tema")==="oscuro")document.documentElement.dataset.tema="oscuro"}catch(e){}</script>' +
     '<link rel="stylesheet" href="/acros_marca.css?v=20261008"><style>' + ART_CSS + '</style>' +
     (jsonld || []).map(j => '<script type="application/ld+json">' + JSON.stringify(j).replace(/</g, '\\u003c') + '</script>').join('') +
+    // 03/12 (nota de Acros 8): el tema oscuro y los colores que se eligen en el panel (Escaparate → Apariencia)
+    '<script src="/acros_config.js"></script><script src="/acros_apariencia.js?v=20261124a" charset="utf-8"></script>' +
     '</head><body>' + cabecera +
     '<main class="ar-main">' + cuerpo + '</main>' + pie +
     '<script>(function(){var b=document.getElementById("alternar-tema");if(b)b.addEventListener("click",function(){var h=document.documentElement,o=h.dataset.tema==="oscuro";if(o)delete h.dataset.tema;else h.dataset.tema="oscuro";try{localStorage.setItem("acros_tema",o?"claro":"oscuro")}catch(e){}});})();</script>' +
@@ -11057,23 +11105,25 @@ async function htmlPaginaArticulo(tipo, slug, d, autor, fechas, previa) {
   const recs = await recuadrosPorId();
   const enlaces = await enlacesPublicados(null);
   const pills = (d.plantilla === 'discusion' ? '<span class="ar-pill opinion">Opinión</span>' : '') + d.publico.map(p => '<span class="ar-pill">' + ESC_HTML(p) + '</span>').join('') + (d.tema ? '<span class="ar-pill tema">' + ESC_HTML(d.tema) + '</span>' : '') + (tipo === 'guia' && d.exchange ? '<span class="ar-pill tema">' + ESC_HTML(d.exchange) + '</span>' : '');
-  const foto = autor && autor.foto ? '<img src="/api/web/imagen/' + ESC_HTML(autor.foto) + '" alt="">' : '<span class="sin" aria-hidden="true"></span>';
+  // 03/12 (Bernardo, por Acros 12): sin foto o sin persona, el logo de Acros; nunca un círculo vacío
+  const foto = autor && autor.foto ? '<img src="/api/web/imagen/' + ESC_HTML(autor.foto) + '" alt="">' : '<span class="sin con-logo" aria-hidden="true">' + ART_LOGO + '</span>';
   const fechaTxt = fechas.publicado ? 'Publicado el ' + artFecha(fechas.publicado) + (fechas.actualizado && artFecha(fechas.actualizado) !== artFecha(fechas.publicado) ? '. Actualizado el ' + artFecha(fechas.actualizado) : '') : 'Vista previa, sin publicar';
   const logo = tipo === 'guia' ? await logoDeExchange(d.exchange) : null;
   const cab = '<nav class="ar-ruta" aria-label="Ruta"><a href="' + ART_RUTA[tipo] + '">' + (tipo === 'guia' ? 'Guías por exchange' : 'Artículos') + '</a> <span aria-hidden="true">›</span> ' + ESC_HTML(d.titulo) + '</nav>' +
     '<header style="max-width:820px"><div style="display:flex;align-items:center;gap:12px">' + imgLogo(logo, 48) + '<div class="ar-pills">' + pills + '</div></div><h1 class="ar-h1">' + ESC_HTML(d.titulo || 'Sin título') + '</h1>' + (d.entradilla ? '<p class="ar-entr">' + ESC_HTML(d.entradilla) + '</p>' : '') +
-    '<div class="ar-autor">' + foto + '<span>' + (autor ? '<strong style="color:var(--titular)">' + ESC_HTML(autor.nombre) + '</strong>, ' + ESC_HTML(autor.puesto) + '<br>' : '') + fechaTxt + '</span></div></header>';
+    '<div class="ar-autor">' + foto + '<span>' + (autor ? '<strong style="color:var(--titular)">' + ESC_HTML(autor.nombre) + '</strong>, ' + ESC_HTML(autor.puesto) + '<br>' : '<strong style="color:var(--titular)">Acros</strong><br>') + fechaTxt + '</span></div></header>';
   const resumen = d.resumen.length ? '<section class="ar-resumen" aria-labelledby="en-pocas"><h2 id="en-pocas">En pocas palabras</h2><ul>' + d.resumen.map(x => '<li>' + artInline(x) + '</li>').join('') + '</ul></section>' : '';
+  // 04/12 (Bernardo, opción C): la portada va justo después de la firma, antes de «En pocas palabras»
   const portada = d.portada ? '<figure><img src="/articulos/img/' + d.portada + '" alt="' + ESC_HTML(d.portada_alt) + '"></figure>' : '';
-  const ficha = autor ? '<section class="ar-ficha">' + foto.replace('<img ', '<img style="width:64px;height:64px;border-radius:50%;object-fit:cover" ') + '<div style="display:flex;flex-direction:column;gap:4px"><strong style="color:var(--titular)">' + ESC_HTML(autor.nombre) + '</strong><span style="font-size:14px">' + ESC_HTML(autor.puesto) + '</span>' + (autor.bio ? '<p style="margin:0;font-size:15px">' + ESC_HTML(autor.bio) + '</p>' : '') + '</div></section>' : '';
+  const ficha = autor ? '<section class="ar-ficha">' + foto.replace('<img ', '<img style="width:64px;height:64px;border-radius:50%;object-fit:cover" ') + '<div style="display:flex;flex-direction:column;gap:4px"><strong style="color:var(--titular)">' + ESC_HTML(autor.nombre) + '</strong><span style="font-size:14px">' + ESC_HTML(autor.puesto) + '</span>' + (autor.bio ? '<p style="margin:0;font-size:15px">' + ESC_HTML(autor.bio) + '</p>' : '') + '</div></section>' : '<section class="ar-ficha">' + foto + '<div style="display:flex;flex-direction:column;gap:4px"><strong style="color:var(--titular)">Acros</strong><p style="margin:0;font-size:15px">' + ESC_HTML(ACROS_ORG_DESC) + '</p></div></section>';   // 03/12: firma la casa sin persona: ficha de Acros, con su logo
   const otros = enlaces.filter(e => e.tipo === tipo && e.slug !== slug).slice(0, 3);
   const sigue = otros.length ? '<section class="ar-sigue"><h2 style="margin:0 0 8px;font-size:17px;color:var(--titular)">Sigue leyendo</h2><div>' + otros.map(e => '<a href="' + ART_RUTA[e.tipo] + '/' + e.slug + '">' + ESC_HTML(e.d.titulo) + '</a>').join('') + '</div></section>' : '';
   const franja = '<section class="ar-franja"><span>¿Cuánto pagarías tú si el año acabara hoy?</span><span style="display:flex;flex-wrap:wrap;gap:8px"><a class="ar-btn claro" href="/simulador' + (tipo === 'guia' && d.exchange ? '?exchange=' + encodeURIComponent(d.exchange) : '') + '">Probar SimulAcros</a><a class="ar-btn nar" href="/empieza-aqui">Hablar con un asesor</a></span></section>';
   const columna = htmlColumna(d, recs, enlaces);
   const coms = previa ? '' : htmlComentarios(tipo, slug, fechas.comentarios || [], fechas.aviso);
-  const cuerpo = cab + '<div class="ar-dos"><article class="ar-cuerpo">' + resumen + portada + (tipo === 'guia' ? htmlVideo(d) : '') + htmlCuerpo(d, recs) + ficha + coms + '</article>' + (columna ? '<div class="ar-col">' + columna + '</div>' : '') + '</div>' + sigue + franja;
+  const cuerpo = cab + '<div class="ar-dos"><article class="ar-cuerpo">' + portada + resumen + (tipo === 'guia' ? htmlVideo(d) : '') + htmlCuerpo(d, recs) + ficha + coms + '</article>' + (columna ? '<div class="ar-col">' + columna + '</div>' : '') + '</div>' + sigue + franja;
   const ruta = ART_RUTA[tipo] + '/' + slug;
-  return marco({ titulo: d.titulo + ' | Acros', descripcion: d.descripcion || d.entradilla, canonico: ruta, cuerpo, jsonld: previa ? [] : jsonLdArticulo(tipo, slug, d, autor, fechas), md: previa ? null : ruta + '.md', actual: tipo, previa });
+  return marco({ compartir: fechas.id ? await imagenCompartir('articulo:' + fechas.id) : null, titulo: d.titulo + ' | Acros', descripcion: d.descripcion || d.entradilla, canonico: ruta, cuerpo, jsonld: previa ? [] : jsonLdArticulo(tipo, slug, d, autor, fechas), md: previa ? null : ruta + '.md', actual: tipo, previa });
 }
 // 19/11 (Vikn): comentarios al final del artículo. Sin «0 comentarios»: la lista y su título solo salen si hay alguno;
 // debajo, siempre, «Escribe un comentario» discreto. Funciona sin programación en la página (formulario normal).
@@ -11098,7 +11148,7 @@ function mdArticulo(tipo, slug, d, autor, fechas) {
   const L = ['# ' + d.titulo, ''];
   if (d.plantilla === 'discusion') L.push('Artículo de opinión.', '');
   if (d.entradilla) L.push(d.entradilla, '');
-  L.push('Fuente: ' + artUrlBase() + ART_RUTA[tipo] + '/' + slug + (autor ? ' | Autor: ' + autor.nombre + ', ' + autor.puesto : '') + (fechas.publicado ? ' | Publicado: ' + artFecha(fechas.publicado) : '') + (fechas.actualizado ? ' | Actualizado: ' + artFecha(fechas.actualizado) : ''), '');
+  L.push('Fuente: ' + artUrlBase() + ART_RUTA[tipo] + '/' + slug + (autor ? ' | Autor: ' + autor.nombre + ', ' + autor.puesto : ' | Autor: Acros') + (fechas.publicado ? ' | Publicado: ' + artFecha(fechas.publicado) : '') + (fechas.actualizado ? ' | Actualizado: ' + artFecha(fechas.actualizado) : ''), '');
   if (d.resumen.length) { L.push('## En pocas palabras', ''); d.resumen.forEach(x => L.push('- ' + x)); L.push(''); }
   if (tipo === 'guia' && d.video) { L.push('Vídeo: https://www.youtube.com/watch?v=' + d.video, ''); if (d.transcripcion) L.push('### Transcripción del vídeo', '', d.transcripcion, ''); }
   for (const b of d.cuerpo) {
@@ -11123,13 +11173,14 @@ function mdArticulo(tipo, slug, d, autor, fechas) {
 async function htmlIndice(tipo, q) {
   const todos = await enlacesPublicados(tipo);
   const publico = ART_PUBLICOS.includes(q.publico) ? q.publico : '';
-  const tema = ART_TEMAS.includes(q.tema) ? q.tema : '';
+  const temasA = await temasArticulos();
+  const tema = temasA.includes(q.tema) ? q.tema : '';
   const lista = todos.filter(e => (!publico || (e.d.publico || []).includes(publico)) && (!tema || e.d.tema === tema));
   const base = ART_RUTA[tipo];
   const esGuia = tipo === 'guia';
   const filtro = (k, v, t) => '<a href="' + base + (v ? '?' + k + '=' + encodeURIComponent(v) : '') + '"' + ((k === 'publico' ? publico : tema) === v ? ' aria-current="page"' : '') + '>' + t + '</a>';
   const filtros = esGuia ? '' : '<nav class="ar-filtros" aria-label="Para quién">' + filtro('publico', '', 'Todos') + ART_PUBLICOS.map(p => filtro('publico', p, p)).join('') + '</nav>' +
-    '<nav class="ar-filtros" aria-label="Temas" style="margin-top:0">' + ART_TEMAS.map(t => '<a href="' + base + '?tema=' + encodeURIComponent(t) + '"' + (tema === t ? ' aria-current="page"' : '') + ' style="border:none;background:var(--circulo);color:var(--suave);min-height:34px;font-size:13px">' + t + '</a>').join('') + '</nav>';
+    '<nav class="ar-filtros temas" aria-label="Temas">' + temasA.map(t => '<a href="' + base + '?tema=' + encodeURIComponent(t) + '"' + (tema === t ? ' aria-current="page"' : '') + '>' + ESC_HTML(t) + '</a>').join('') + '</nav>';
   const guiasPub = esGuia ? lista : await enlacesPublicados('guia');
   const logos = {}; for (const g of guiasPub) logos[g.slug] = await logoDeExchange(g.d.exchange);
   const barraGuias = guiasPub.length ? '<section class="ar-guias" aria-labelledby="t-guias"><div style="display:flex;flex-wrap:wrap;gap:8px;align-items:baseline;justify-content:space-between"><h2 id="t-guias" style="margin:0;font-size:20px;color:var(--titular)">Guías por exchange</h2><span style="font-size:14px">Qué archivo descargar y dónde está</span></div><div class="fila">' +
@@ -11139,11 +11190,11 @@ async function htmlIndice(tipo, q) {
       (lista.length ? '<div class="ar-guias" style="margin-top:8px"><div class="fila">' + lista.map(g => '<a class="g" href="/guias/' + g.slug + '">' + (imgLogo(logos[g.slug], 56) || '') + '<span>' + ESC_HTML(g.d.exchange || g.d.titulo) + '</span></a>').join('') + '</div></div>' : '<p>Muy pronto publicaremos aquí las primeras guías.</p>') +
       '<section class="ar-franja"><span>¿Ya tienes tus archivos?</span><span style="display:flex;flex-wrap:wrap;gap:8px"><a class="ar-btn claro" href="/simulador">Probar SimulAcros</a><a class="ar-btn nar" href="/empieza-aqui">Hablar con un asesor</a></span></section>';
     const jsonldG = [{ '@context': 'https://schema.org', '@type': 'CollectionPage', name: 'Guías por exchange', url: artUrlBase() + base, inLanguage: 'es-ES', hasPart: lista.slice(0, 50).map(e => ({ '@type': 'Article', headline: e.d.titulo, url: artUrlBase() + base + '/' + e.slug })) }];
-    return marco({ titulo: 'Guías por exchange: qué archivo descargar para tu renta | Acros', descripcion: 'Paso a paso, con vídeo, para descargar el historial correcto de cada exchange y declarar tus criptomonedas en España.', canonico: base, cuerpo: cuerpoG, jsonld: jsonldG, actual: tipo });
+    return marco({ compartir: await imagenCompartir('indice:guias'), titulo: 'Guías por exchange: qué archivo descargar para tu renta | Acros', descripcion: 'Paso a paso, con vídeo, para descargar el historial correcto de cada exchange y declarar tus criptomonedas en España.', canonico: base, cuerpo: cuerpoG, jsonld: jsonldG, actual: tipo });
   }
   const destacado = !publico && !tema && lista.length ? lista[0] : null;
   const resto = destacado ? lista.slice(1) : lista;
-  const htmlDestacado = destacado ? '<article class="ar-destacado"><div class="ar-pills"><span class="ar-pill" style="background:#23402F;color:#FBF8F2">Destacado</span>' + (destacado.d.plantilla === 'discusion' ? '<span class="ar-pill opinion">Opinión</span>' : '') + (destacado.d.publico || []).map(p => '<span class="ar-pill">' + ESC_HTML(p) + '</span>').join('') + (destacado.d.tema ? '<span class="ar-pill tema">' + ESC_HTML(destacado.d.tema) + '</span>' : '') + '</div><h2><a href="' + base + '/' + destacado.slug + '">' + ESC_HTML(destacado.d.titulo) + '</a></h2>' + (destacado.d.entradilla ? '<p style="margin:0">' + ESC_HTML(destacado.d.entradilla) + '</p>' : '') + '<a class="ar-btn" href="' + base + '/' + destacado.slug + '" style="align-self:flex-start">Leer el artículo</a></article>' : '';
+  const htmlDestacado = destacado ? '<article class="ar-destacado"><div class="ar-pills"><span class="ar-pill dest">Destacado</span>' + (destacado.d.plantilla === 'discusion' ? '<span class="ar-pill opinion">Opinión</span>' : '') + (destacado.d.publico || []).map(p => '<span class="ar-pill">' + ESC_HTML(p) + '</span>').join('') + (destacado.d.tema ? '<span class="ar-pill tema">' + ESC_HTML(destacado.d.tema) + '</span>' : '') + '</div><h2><a href="' + base + '/' + destacado.slug + '">' + ESC_HTML(destacado.d.titulo) + '</a></h2>' + (destacado.d.entradilla ? '<p style="margin:0">' + ESC_HTML(destacado.d.entradilla) + '</p>' : '') + '<a class="ar-leer" href="' + base + '/' + destacado.slug + '">Leer el artículo</a></article>' : '';
   const tarjetas = resto.map(e => '<article class="ar-tarj"><div class="ar-pills">' + (e.d.plantilla === 'discusion' ? '<span class="ar-pill opinion">Opinión</span>' : '') + (e.d.publico || []).map(p => '<span class="ar-pill">' + ESC_HTML(p) + '</span>').join('') + (e.d.tema ? '<span class="ar-pill tema">' + ESC_HTML(e.d.tema) + '</span>' : '') + (esGuia && e.d.exchange ? '<span class="ar-pill tema">' + ESC_HTML(e.d.exchange) + '</span>' : '') + '</div>' +
     '<h2><a href="' + base + '/' + e.slug + '">' + ESC_HTML(e.d.titulo) + '</a></h2>' + (e.d.entradilla ? '<p>' + ESC_HTML(e.d.entradilla) + '</p>' : '') + '<small>' + (e.actualizado ? 'Actualizado el ' + artFecha(e.actualizado) : '') + '</small></article>').join('');
   const titulo = esGuia ? 'Guías por exchange: qué archivo descargar para tu renta' : 'Fiscalidad de las criptomonedas, explicada por asesores';
@@ -11153,7 +11204,7 @@ async function htmlIndice(tipo, q) {
     (tarjetas ? '<div class="ar-rejilla">' + tarjetas + '</div>' : (destacado ? '' : '<p>' + (todos.length ? 'No hay nada con ese filtro todavía.' : 'Muy pronto publicaremos aquí los primeros artículos.') + '</p>')) +
     '<section class="ar-franja"><span>¿Cuánto pagarías tú si el año acabara hoy?</span><span style="display:flex;flex-wrap:wrap;gap:8px"><a class="ar-btn claro" href="/simulador">Probar SimulAcros</a><a class="ar-btn nar" href="/empieza-aqui">Hablar con un asesor</a></span></section>';
   const jsonld = [{ '@context': 'https://schema.org', '@type': 'CollectionPage', name: titulo, url: artUrlBase() + base, inLanguage: 'es-ES', hasPart: lista.slice(0, 50).map(e => ({ '@type': 'Article', headline: e.d.titulo, url: artUrlBase() + base + '/' + e.slug })) }];
-  return marco({ titulo: titulo + ' | Acros', descripcion: entr, canonico: base + (publico || tema ? '?' + (publico ? 'publico=' + encodeURIComponent(publico) : 'tema=' + encodeURIComponent(tema)) : ''), cuerpo, jsonld, actual: tipo });
+  return marco({ compartir: await imagenCompartir('indice:articulos'), titulo: titulo + ' | Acros', descripcion: entr, canonico: base + (publico || tema ? '?' + (publico ? 'publico=' + encodeURIComponent(publico) : 'tema=' + encodeURIComponent(tema)) : ''), cuerpo, jsonld, actual: tipo });
 }
 const htmlNoEncontrado = tipo => marco({ titulo: 'No encontrado | Acros', descripcion: '', canonico: ART_RUTA[tipo], cuerpo: '<h1 class="ar-h1">Esta página no existe</h1><p>Puede que se haya movido. <a href="' + ART_RUTA[tipo] + '">Ver todos ' + (tipo === 'guia' ? 'las guías' : 'los artículos') + '</a>.</p>', actual: tipo, previa: true });
 
@@ -11230,11 +11281,11 @@ for (const tipo of ART_TIPOS) {
       if (!f.length) return enviarHtml(res, htmlNoEncontrado(tipo), 404);
       const d = JSON.parse(f[0].publicado), autor = await autorPublico(await firmanteDe(d, f[0])), comentarios = await comentariosPublicos(f[0].id);
       const aviso = ['gracias', 'error'].includes(req.query.comentario) ? req.query.comentario : '';
-      enviarHtml(res, await htmlPaginaArticulo(tipo, f[0].slug, d, autor, { publicado: f[0].publicado_en, actualizado: f[0].actualizado_publico_en, comentarios, aviso }, false));
+      enviarHtml(res, await htmlPaginaArticulo(tipo, f[0].slug, d, autor, { id: f[0].id, publicado: f[0].publicado_en, actualizado: f[0].actualizado_publico_en, comentarios, aviso }, false));
     } catch (e) { console.error('Página de artículo:', e); res.status(500).send('Error'); }
   });
 }
-app.get('/articulos/img/:id([a-f0-9]{32})', async (req, res) => {
+app.get(['/articulos/img/:id([a-f0-9]{32})', '/articulos/img/:id([a-f0-9]{32}).jpg'], async (req, res) => {
   const [f] = await pool.execute('SELECT tipo, datos FROM articulos_imagenes WHERE id = ?', [req.params.id]);
   if (!f.length) return res.status(404).end();
   res.set({ 'Content-Type': f[0].tipo, 'Cache-Control': 'public, max-age=31536000, immutable', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'", 'X-Content-Type-Options': 'nosniff' }).send(f[0].datos);
@@ -11272,7 +11323,7 @@ app.get('/api/admin/articulos', requiereSesionAsesor, async (req, res) => {
   const [f] = await pool.query('SELECT a.*, s.nombre AS autor_nombre FROM articulos a LEFT JOIN asesores s ON s.id = a.autor_asesor_id ORDER BY a.actualizado_en DESC');
   const [[c]] = await pool.query("SELECT COUNT(*) n FROM articulos_comentarios WHERE estado = 'pendiente'");
   const [[pq]] = await pool.query("SELECT SUM(estado = 'nueva') nuevas, SUM(estado = 'respondida') respondidas FROM preguntas");
-  res.json({ articulos: f.map(x => artFila(x, false)), es_admin: !!req.asesor.esAdmin, yo: req.asesor.id, publicos: ART_PUBLICOS, temas: ART_TEMAS, comentarios_pendientes: c.n,
+  res.json({ articulos: f.map(x => artFila(x, false)), es_admin: !!req.asesor.esAdmin, yo: req.asesor.id, publicos: ART_PUBLICOS, temas: await temasArticulos(), comentarios_pendientes: c.n,
     firmantes: await firmantes(), firma_defecto: await firmaPorDefecto(), preguntas_nuevas: Number(pq.nuevas) || 0, preguntas_por_publicar: Number(pq.respondidas) || 0 });
 });
 app.post('/api/admin/articulos', requiereSesionAsesor, async (req, res) => {
@@ -11356,6 +11407,7 @@ app.post('/api/admin/articulos/:id(\\d+)/publicar', requiereSesionAsesor, async 
     [JSON.stringify(d), req.asesor.id, f.id]);
   const fp = await artCargar(f.id);
   avisarAutorArticulo(fp, 'publicado', req);
+  avisarBuscadores([ART_RUTA[fp.tipo] + '/' + fp.slug, ART_RUTA[fp.tipo]]);
   res.json(artFila(fp, true));
 });
 app.post('/api/admin/articulos/:id(\\d+)/devolver', requiereSesionAsesor, async (req, res) => {
@@ -11371,7 +11423,7 @@ app.post('/api/admin/articulos/:id(\\d+)/despublicar', requiereSesionAsesor, asy
   if (!req.asesor.esAdmin) return res.status(403).json({ error: 'Solo un administrador lo retira' });
   const f = await artCargar(req.params.id); if (!f) return res.status(404).json({ error: 'No existe' });
   await pool.execute("UPDATE articulos SET publicado = NULL, estado = 'borrador' WHERE id = ?", [f.id]);
-  if (f.publicado) avisarAutorArticulo(f, 'retirado', req);
+  if (f.publicado) { avisarAutorArticulo(f, 'retirado', req); avisarBuscadores([ART_RUTA[f.tipo] + '/' + f.slug, ART_RUTA[f.tipo]]); }
   res.json(artFila(await artCargar(f.id), true));
 });
 app.delete('/api/admin/articulos/:id(\\d+)', requiereSesionAsesor, async (req, res) => {
@@ -11466,6 +11518,83 @@ app.delete('/api/admin/articulos-comentarios/:id(\\d+)', requiereSesionAsesor, a
   res.json({ ok: true });
 });
 
+// ---------------- 03/12: imágenes para compartir. El servidor dice qué hay que dibujar; el panel lo dibuja y lo sube.
+const COMP_INDICES = [
+  { clave: 'indice:preguntas', etiqueta: 'Preguntas y respuestas', titulo: 'Tus dudas sobre criptos e impuestos, respondidas por asesores', pie: 'acrosfi.es/preguntas', cta: '¡Pregúntanos tus dudas!' },
+  { clave: 'indice:articulos', etiqueta: 'Artículos', titulo: 'Fiscalidad de las criptomonedas, explicada por asesores', pie: 'acrosfi.es/articulos', cta: 'Leer los artículos' },
+  { clave: 'indice:guias', etiqueta: 'Guías por exchange', titulo: 'Qué archivo descargar de tu exchange para la renta', pie: 'acrosfi.es/guias', cta: 'Ver las guías' },
+];
+async function compartirQueDibujar() {
+  const l = COMP_INDICES.map(x => ({ ...x, v: 2 }));
+  const [pq] = await pool.query("SELECT id, titulo FROM preguntas WHERE estado = 'publicada'");
+  pq.forEach(x => l.push({ clave: 'pregunta:' + x.id, etiqueta: 'Preguntas y respuestas', titulo: x.titulo, pie: 'acrosfi.es/preguntas', cta: '¡Pregúntanos tus dudas!', v: 2 }));
+  for (const e of await enlacesPublicadosConId()) {
+    const guia = e.tipo === 'guia';
+    if (e.d.portada) l.push({ clave: 'articulo:' + e.id, portada: e.d.portada });
+    else l.push({ v: 2, clave: 'articulo:' + e.id, etiqueta: guia ? 'Guía paso a paso' + (e.d.exchange ? ': ' + e.d.exchange : '') : (e.d.plantilla === 'discusion' ? 'Opinión' : 'Artículo'), titulo: e.d.titulo || '', pie: 'acrosfi.es' + ART_RUTA[e.tipo], cta: guia ? 'Ver la guía' : 'Leer el artículo' });
+  }
+  l.forEach(x => { const { clave, ...resto } = x; x.texto = JSON.stringify(resto).slice(0, 1000); });
+  return l;
+}
+async function enlacesPublicadosConId() {
+  const [f] = await pool.query('SELECT id, tipo, slug, publicado FROM articulos WHERE publicado IS NOT NULL');
+  return f.map(x => { let d = {}; try { d = JSON.parse(x.publicado); } catch (e) {} return { id: x.id, tipo: x.tipo, slug: x.slug, d }; });
+}
+app.get('/api/admin/compartir/pendientes', requiereSesionAsesor, async (req, res) => {
+  const [hechas] = await pool.query('SELECT clave, texto FROM compartir_imagenes');
+  const ya = Object.fromEntries(hechas.map(x => [x.clave, x.texto]));
+  const logo = ART_LOGO.replace('<svg ', '<svg xmlns="http://www.w3.org/2000/svg" ').replace(' aria-hidden="true"', '');
+  res.json({ ancho: COMP_ANCHO, alto: COMP_ALTO, logo, pendientes: (await compartirQueDibujar()).filter(x => ya[x.clave] !== x.texto) });
+});
+app.post('/api/admin/compartir', requiereSesionAsesor, async (req, res) => {
+  const b = req.body || {}, x = (await compartirQueDibujar()).find(y => y.clave === b.clave);
+  if (!x) return res.status(400).json({ error: 'Eso ya no se publica' });
+  if (b.texto !== x.texto) return res.status(409).json({ error: 'Ha cambiado mientras se dibujaba' });
+  const [im] = await pool.execute('SELECT tipo, ancho, alto FROM articulos_imagenes WHERE id = ?', [String(b.imagen || '')]);
+  if (!im.length || im[0].tipo !== 'image/jpeg' || im[0].ancho !== COMP_ANCHO || im[0].alto !== COMP_ALTO) return res.status(400).json({ error: 'La imagen tiene que ser un JPG de ' + COMP_ANCHO + ' × ' + COMP_ALTO });
+  await pool.execute('INSERT INTO compartir_imagenes (clave, imagen, texto) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE imagen = VALUES(imagen), texto = VALUES(texto)', [x.clave, b.imagen, x.texto]);
+  res.json({ ok: true });
+});
+
+// ---------------- 03/12 (Bernardo, por Acros 12): avisar a los buscadores al publicar o retirar (IndexNow).
+// Lo usan Bing (y con él Copilot y ChatGPT, que buscan en Bing), Yandex, Seznam, Naver y otros; Google no lo admite: para
+// Google, el panel enseña la dirección y recuerda pedir la indexación en Search Console. La clave se crea sola la primera
+// vez (ajustes.indexnow_clave) y se sirve en /articulos/<clave>.txt, /guias/<clave>.txt y /preguntas/<clave>.txt, que
+// ya pasan por el Worker: una clave en cada sección, porque IndexNow solo acepta direcciones por debajo de donde está.
+// Nunca frena la publicación: si el aviso falla, queda en el registro del servidor y en ajustes.indexnow_ultimo.
+const INDEXNOW_URL = process.env.INDEXNOW_URL || 'https://api.indexnow.org/indexnow';
+let indexnowClave = null;
+async function claveIndexNow() {
+  if (indexnowClave) return indexnowClave;
+  const [f] = await pool.execute("SELECT valor FROM ajustes WHERE clave = 'indexnow_clave'");
+  if (f.length && /^[a-f0-9]{32}$/.test(f[0].valor || '')) return (indexnowClave = f[0].valor);
+  const k = crypto.randomBytes(16).toString('hex');
+  await pool.execute("INSERT INTO ajustes (clave, valor) VALUES ('indexnow_clave', ?) ON DUPLICATE KEY UPDATE valor = valor", [k]);
+  const [g] = await pool.execute("SELECT valor FROM ajustes WHERE clave = 'indexnow_clave'");
+  return (indexnowClave = g[0].valor);
+}
+app.get('/:sec(articulos|guias|preguntas)/:k([a-f0-9]{32}).txt', async (req, res) => {
+  try { if (req.params.k !== await claveIndexNow()) return res.status(404).type('text/plain').send('No encontrado');
+    res.set({ 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=86400' }).send(req.params.k); } catch (e) { res.status(500).end(); }
+});
+function avisarBuscadores(rutas) {
+  // En las pruebas solo se avisa si se ha puesto INDEXNOW_URL (un servidor de imitación); nunca a los buscadores de verdad
+  if (process.env.INDEXNOW === '0' || (process.env.ACROS_PRUEBAS === '1' && !process.env.INDEXNOW_URL)) return;
+  (async () => {
+    const base = artUrlBase(), host = new URL(base).host, clave = await claveIndexNow(), estado = [];
+    const porSeccion = {};
+    for (const r of new Set(rutas)) { const sec = (String(r).match(/^\/(articulos|guias|preguntas)(\/|$)/) || [])[1]; if (sec) (porSeccion[sec] = porSeccion[sec] || []).push(base + r); }
+    for (const [sec, urlList] of Object.entries(porSeccion)) {
+      try {
+        const r = await fetch(INDEXNOW_URL, { method: 'POST', headers: { 'Content-Type': 'application/json; charset=utf-8' }, body: JSON.stringify({ host, key: clave, keyLocation: base + '/' + sec + '/' + clave + '.txt', urlList }), signal: AbortSignal.timeout(10000) });
+        estado.push({ sec, urls: urlList.length, http: r.status });
+        if (r.status >= 300) console.error('IndexNow (' + sec + '): respuesta ' + r.status);
+      } catch (e) { estado.push({ sec, urls: urlList.length, error: e.message }); console.error('IndexNow (' + sec + '):', e.message); }
+    }
+    await pool.execute("INSERT INTO ajustes (clave, valor) VALUES ('indexnow_ultimo', ?) ON DUPLICATE KEY UPDATE valor = VALUES(valor)", [JSON.stringify({ en: new Date().toISOString(), rutas: [...new Set(rutas)], estado })]);
+  })().catch(e => console.error('IndexNow:', e.message));
+}
+
 // ---------------- 19/11: visitas de las IA, para el panel
 app.get('/api/admin/articulos-visitas-ia', requiereSesionAsesor, async (req, res) => {
   const dias = Math.min(365, Math.max(7, Number(req.query.dias) || 30));
@@ -11506,6 +11635,14 @@ async function firmantes() {
   const [f] = await pool.query('SELECT a.id, COALESCE(p.nombre, a.nombre) nombre FROM asesores a LEFT JOIN personas p ON p.asesor_id = a.id AND p.activa = 1 WHERE a.activo = 1 ORDER BY nombre');
   return f.map(x => ({ id: x.id, nombre: x.nombre }));
 }
+// 03/12: temas de los artículos y guías (solo administradores). Un tema que se quita no se borra de los artículos que ya lo tienen.
+app.put('/api/admin/articulos-temas', requiereSesionAsesor, async (req, res) => {
+  if (!req.asesor.esAdmin) return res.status(403).json({ error: 'Solo un administrador' });
+  const l = limpiarTemasArticulos((req.body || {}).temas);
+  if (!l.length) return res.status(400).json({ error: 'Pon al menos un tema' });
+  await pool.execute("INSERT INTO ajustes (clave, valor) VALUES ('articulos_temas', ?) ON DUPLICATE KEY UPDATE valor = VALUES(valor)", [JSON.stringify(l)]);
+  res.json({ ok: true, temas: l });
+});
 app.put('/api/admin/articulos-ajustes', requiereSesionAsesor, async (req, res) => {
   if (!req.asesor.esAdmin) return res.status(403).json({ error: 'Solo un administrador' });
   const id = Number((req.body || {}).firma_defecto) || 0;
@@ -11558,11 +11695,12 @@ const PREG_CSS = `
 .pq-nota{font-size:13px;margin:0}.pq-ok{font-size:15px;margin:8px 0 0;color:var(--titular)}
 .pq-lista{list-style:none;margin:24px 0 0;padding:0;display:flex;flex-direction:column}
 .pq-lista li{border-top:1px solid var(--linea);padding:16px 0;display:flex;flex-direction:column;gap:6px}
-.pq-lista a.t{font-family:var(--f-display);font-size:21px;line-height:1.3;color:var(--titular);text-decoration:none;font-weight:600}
+.pq-lista a.t{font-family:var(--f-display);font-size:19px;line-height:1.3;color:var(--titular);text-decoration:none;font-weight:600}
 .pq-lista p{margin:0;font-size:15px}.pq-lista small{font-size:13px}.pq-meta{display:flex;flex-wrap:wrap;gap:4px 18px}
 .pq-resp{max-width:760px;display:flex;flex-direction:column;gap:14px;margin-top:20px}
 .pq-resp p{margin:0}
 .pq-firma{display:flex;align-items:center;gap:12px;font-size:14px;border-top:1px solid var(--linea);padding-top:14px;margin-top:8px}
+.pq-firma .sin.con-logo{display:flex;align-items:center;justify-content:center;padding:10px 9px 11px}.pq-firma .sin.con-logo svg{width:100%;height:100%;fill:var(--acento)}
 .pq-firma img,.pq-firma .sin{width:44px;height:44px;border-radius:50%;object-fit:cover;background:var(--circulo);flex-shrink:0}
 .pq-otra{max-width:760px;margin-top:28px;font-size:15px}
 .pq-pestanas{display:flex;margin:22px 0 0;border-bottom:1px solid var(--linea);overflow-x:auto;scrollbar-width:none}.pq-pestanas::-webkit-scrollbar{display:none}
@@ -11589,6 +11727,9 @@ const PREG_CSS = `
 .pq-asesor p{margin:0}.pq-lado .pq-asesor{gap:12px}.pq-asesor p+p{margin-top:-4px}
 .pq-asesor .pq-asesor-btn{display:flex;align-items:center;justify-content:center;min-height:48px;margin-top:4px;padding:0 18px;border-radius:8px;background:#BD561B;color:#fff;font-weight:700;font-size:16px;text-decoration:none;transition:background-color .2s ease,transform .2s ease}
 .pq-asesor .pq-asesor-btn:hover{background:#A84C18;transform:translateY(-1px)}
+/* 03/12 (Bernardo): en oscuro, el recuadro del asesor con las superficies del tema, sin el degradado verde */
+html[data-tema="oscuro"] .pq-asesor{background:var(--panel);border:1px solid var(--linea);color:var(--suave);box-shadow:none}
+html[data-tema="oscuro"] .pq-asesor strong{color:var(--titular)}html[data-tema="oscuro"] .pq-asesor .pq-asesor-tel{color:var(--suave)}html[data-tema="oscuro"] .pq-asesor .pq-asesor-tel a{color:var(--titular)}
 .pq-asesor .pq-asesor-tel{font-size:14px;color:#EEF1EA;text-align:center}.pq-asesor .pq-asesor-tel a{color:#FBF8F2;font-weight:600;text-decoration:none;white-space:nowrap}.pq-asesor .pq-asesor-tel a:hover{text-decoration:underline}
 @media (max-width:600px){.pq-pestanas a{padding:12px 10px 10px;font-size:15px}}
 @media (max-width:960px){.pq-rej{grid-template-columns:minmax(0,1fr);gap:36px}.pq-lado{padding-top:0;border-top:1px solid var(--linea);padding-top:28px}}
@@ -11939,7 +12080,7 @@ async function htmlIndicePreguntas(q) {
   // e IA en la descripción, en estos datos estructurados y en /preguntas.md. Nada de texto oculto en la página.
   const jsonld = [{ '@context': 'https://schema.org', '@type': 'CollectionPage', name: 'Preguntas y respuestas sobre criptomonedas e impuestos', description: PREG_DESCRIPCION, url: base + '/preguntas', inLanguage: 'es-ES',
     about: PREG_SOBRE.map(name => ({ '@type': 'Thing', name })), publisher: { '@type': 'Organization', name: 'Acros', url: base, description: ACROS_ORG_DESC, knowsAbout: PREG_SOBRE }, hasPart: f.slice(0, 50).map(x => ({ '@type': 'QAPage', name: x.titulo, url: base + '/preguntas/' + x.slug })) }];
-  return marco({ titulo: 'Preguntas y respuestas sobre criptomonedas e impuestos | Acros', descripcion: PREG_META, canonico: '/preguntas' + (tema ? '?tema=' + encodeURIComponent(tema) : ''), cuerpo: '<style>' + PREG_CSS + '</style>' + cuerpo, jsonld, md: '/preguntas.md', actual: 'preguntas' });
+  return marco({ compartir: await imagenCompartir('indice:preguntas'), titulo: 'Preguntas y respuestas sobre criptomonedas e impuestos | Acros', descripcion: PREG_META, canonico: '/preguntas' + (tema ? '?tema=' + encodeURIComponent(tema) : ''), cuerpo: '<style>' + PREG_CSS + '</style>' + cuerpo, jsonld, md: '/preguntas.md', actual: 'preguntas' });
 }
 const PREG_DESCRIPCION = 'Preguntas reales sobre criptomonedas e impuestos en España (renta, modelo 721, staking, DeFi, exchanges, residencia fiscal), respondidas por los asesores de Acros, asesoría fiscal especializada en cripto con economista colegiado en el Colegio de Economistas de Madrid.';
 // Lo que enseña Google debajo del título (unos 150 caracteres): palabras clave y quién responde, en tono natural
@@ -11969,14 +12110,15 @@ function jsonLdPregunta(x, autor) {
     { '@type': 'ListItem', position: 1, name: 'Preguntas y respuestas', item: base + '/preguntas' }, { '@type': 'ListItem', position: 2, name: x.titulo, item: url }] }];
 }
 async function htmlPregunta(x, autor) {
-  const foto = autor && autor.foto ? '<img src="/api/web/imagen/' + ESC_HTML(autor.foto) + '" alt="">' : '<span class="sin" aria-hidden="true"></span>';
+  // 03/12 (Bernardo, por Acros 12): sin foto o sin persona, el logo de Acros; nunca un círculo vacío
+  const foto = autor && autor.foto ? '<img src="/api/web/imagen/' + ESC_HTML(autor.foto) + '" alt="">' : '<span class="sin con-logo" aria-hidden="true">' + ART_LOGO + '</span>';
   const cuerpo = '<div class="pq-rej"><div class="pq-principal"><nav class="ar-ruta" aria-label="Ruta"><a href="/preguntas">Preguntas y respuestas</a> <span aria-hidden="true">›</span> ' + (x.tema ? '<a href="/preguntas?tema=' + encodeURIComponent(x.tema) + '">' + ESC_HTML(x.tema) + '</a>' + (x.subtema ? ' <span aria-hidden="true">›</span> ' + ESC_HTML(x.subtema) : '') : 'Pregunta') + '</nav>' +
     '<h1 class="ar-h1" style="max-width:820px">' + ESC_HTML(x.titulo) + '</h1>' +
     '<section class="pq-resp ar-cuerpo">' + pregParrafos(x.respuesta) +
     '<div class="pq-firma">' + foto + '<span>' + (autor ? 'Responde <strong style="color:var(--titular)">' + ESC_HTML(autor.nombre) + '</strong>, ' + ESC_HTML(autor.puesto) + '<br>' : 'Responde el equipo de Acros<br>') + 'Respondida el ' + artFecha(x.publicado_en) + (x.actualizado_en && artFecha(x.actualizado_en) !== artFecha(x.publicado_en) ? '. Actualizada el ' + artFecha(x.actualizado_en) : '') + '</span></div></section>' +
     '<section class="pq-otra"><h2 style="margin:0 0 8px;font-size:17px;color:var(--titular)">¿Tienes otra duda?</h2>' + htmlFormPregunta('', await temasPreguntas()) + '</section></div>' + await htmlLadoPreguntas({ x }) + '</div>' +
     '<section class="ar-franja"><span>¿Cuánto pagarías tú si el año acabara hoy?</span><a class="ar-btn claro" href="/simulador">Probar SimulAcros</a></section>';
-  return marco({ titulo: x.titulo + ' | Acros', descripcion: pregPrimera(x.respuesta, 155), canonico: '/preguntas/' + x.slug, cuerpo: '<style>' + PREG_CSS + '</style>' + cuerpo, jsonld: jsonLdPregunta(x, autor), md: '/preguntas/' + x.slug + '.md', actual: 'preguntas' });
+  return marco({ compartir: await imagenCompartir('pregunta:' + x.id), titulo: x.titulo + ' | Acros', descripcion: pregPrimera(x.respuesta, 155), canonico: '/preguntas/' + x.slug, cuerpo: '<style>' + PREG_CSS + '</style>' + cuerpo, jsonld: jsonLdPregunta(x, autor), md: '/preguntas/' + x.slug + '.md', actual: 'preguntas' });
 }
 function mdPregunta(x, autor) {
   return ['# ' + x.titulo, '', 'Fuente: ' + artUrlBase() + '/preguntas/' + x.slug + (autor ? ' | Responde: ' + autor.nombre + ', ' + autor.puesto : '') + ' | Respondida: ' + artFecha(x.publicado_en), '',
@@ -12052,15 +12194,19 @@ app.put('/api/admin/preguntas/:id(\\d+)', requiereSesionAsesor, async (req, res)
   const titulo = artTxt(b.titulo, 200).replace(/\s+/g, ' '), respuesta = artTxt(b.respuesta, 6000), tema = (await temasPreguntas()).some(t => t.tema === b.tema) || b.tema === x.tema ? artTxt(b.tema, 40) : '', subtema = artTxt(b.subtema, 60);
   if (!titulo || !respuesta) return res.status(400).json({ error: 'Escribe la pregunta tal como se publicará y su respuesta' });
   const publicar = !!b.publicar || x.estado === 'publicada';
+  // 03/12: una pregunta ya publicada solo la cambia un administrador (antes salía el mensaje de «guardar y avisar»)
+  if (x.estado === 'publicada' && !req.asesor.esAdmin) return res.status(403).json({ error: 'Solo un administrador puede cambiar una pregunta publicada.' });
   if (publicar && !req.asesor.esAdmin) return res.status(403).json({ error: 'La publica un administrador. Guarda la respuesta y avísale.' });
   const slug = x.slug || await pregSlugLibre(artSlug(titulo), x.id);
   await pool.execute(`UPDATE preguntas SET titulo = ?, respuesta = ?, tema = ?, subtema = ?, slug = ?, respondida_por_asesor_id = COALESCE(respondida_por_asesor_id, ?),
       estado = ?, publicado_en = IF(? AND publicado_en IS NULL, NOW(), publicado_en), actualizado_en = IF(estado = 'publicada', NOW(), actualizado_en) WHERE id = ?`,
     [titulo, respuesta, tema || null, subtema || null, slug, req.asesor.id, publicar ? 'publicada' : 'respondida', publicar ? 1 : 0, x.id]);
+  if (publicar) avisarBuscadores(['/preguntas/' + slug, '/preguntas']);
   res.json({ ok: true, estado: publicar ? 'publicada' : 'respondida', url: '/preguntas/' + slug });
 });
 app.post('/api/admin/preguntas/:id(\\d+)/:que(descartar|retirar)', requiereSesionAsesor, async (req, res) => {
   if (!req.asesor.esAdmin) return res.status(403).json({ error: 'Solo un administrador' });
+  if (req.params.que === 'retirar') { const [pr] = await pool.execute("SELECT slug FROM preguntas WHERE id = ? AND estado = 'publicada'", [Number(req.params.id)]); if (pr.length && pr[0].slug) avisarBuscadores(['/preguntas/' + pr[0].slug, '/preguntas']); }
   await pool.execute('UPDATE preguntas SET estado = ? WHERE id = ?', [req.params.que === 'descartar' ? 'descartada' : 'respondida', Number(req.params.id)]);
   res.json({ ok: true });
 });
