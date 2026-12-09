@@ -413,7 +413,7 @@ async function enviarCorreo(destinatario, asunto, html, texto, opciones = {}) {
 // ACROS y el botón siguen viéndose. Va con versión en texto plano.
 // ================================================================
 const ESC_HTML = t => String(t == null ? '' : t).replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
-function plantillaCorreo({ titulo, parrafos = [], boton, nota, hilo }) {
+function plantillaCorreoBase({ titulo, parrafos = [], boton, nota, hilo }) {   // 08/12: la de siempre; plantillaCorreo (abajo) cambia los textos si hace falta
   // 29/10 (Vikn): botón centrado y grande, aviso del enlace justificado, pie centrado con el texto de marca y, si hace falta, un hilo
   // de mensajes (lo que pidió el cliente y lo que se le responde). Ancho máximo 600 px: en el móvil ocupa todo el ancho de la pantalla.
   const img = n => SITE_URL ? `${SITE_URL}/marca/${n}` : null;
@@ -451,7 +451,7 @@ function plantillaCorreo({ titulo, parrafos = [], boton, nota, hilo }) {
 </body></html>`;
   const sinEtiquetas = t => String(t).replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&');
   const texto = [titulo, '', ...parrafos.map(sinEtiquetas), ...(hilo || []).flatMap(h => ['', '> ' + h.quien + (h.fecha ? ', ' + h.fecha : '') + ':', ...String(h.texto).split('\n').map(l => '> ' + l)]), '', boton ? boton.texto + ': ' + boton.url : '', nota ? '\n' + sinEtiquetas(nota) : '', '', '— Acros, tu asesoría fiscal de criptoactivos. Contacta en: acrosfi.es / 668 17 00 20'].join('\n');
-  return { html, texto };
+  return { html: conTelAcros(html), texto: conTelAcros(texto) };   // 08/12: el teléfono, el de «Contacto»
 }
 
 // ================================================================
@@ -970,6 +970,7 @@ async function asegurarEsquema() {
       await prepararMapas();  // 11/11: mapa cripto (inicial, final y diferencias)
       await prepararCierre();  // 11/11: cierre del expediente
       await prepararMedioCamino();  // 12/11: solicitudes a medio camino (fase, nombre, apellidos…)
+      await prepararPerfilCripto();  // 04/12: perfil cripto del cliente y batería de cada año
       await prepararDocumentosIntegros();  // 12/11: documentos íntegros   // 03/11: formatos de archivo conocidos (semilla) y columnas de renombrado   // 15/10: nombre del archivo tal cual lo subió el cliente
       await pool.execute('CREATE TABLE IF NOT EXISTS ajustes (`clave` VARCHAR(60) PRIMARY KEY, `valor` TEXT NULL, `actualizado_en` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP)');   // 15/10
       setTimeout(cargarCanales, 500);
@@ -1235,6 +1236,8 @@ async function asegurarEsquema() {
       // Los encargos aceptados antes de esto pasan a servicios con el ejercicio deducido (sin confirmar)
       try { await migrarServiciosExistentes(); } catch (err) { console.error('Migración de servicios:', err.message); }
 
+      await asegurarPropuestasIva().catch(e => console.error('Propuestas (IVA): columnas', e.message));   // 08/12
+      await asegurarInvita().catch(e => console.error('Invita a un amigo: tablas', e.message));   // 08/12
       console.log('Todas las tablas están listas (llamada, presupuesto, propuestas, pagos, diligencias, acceso, documentos fiscales, asesores, sesiones de cliente, empresas, web pública, mensajes, copias, entregas).');
       return;
     } catch (err) {
@@ -1732,6 +1735,7 @@ app.post('/api/presupuesto', async (req, res) => {
   const { utm, origen } = resolverAtribucion(req.body);
   const conCuestionario = !!(cuestionario && Object.keys(cuestionario).length);
   const tokenCuest = conCuestionario ? null : crypto.randomBytes(16).toString('hex');
+  const codigos = await codigoDeSolicitud(req.body || {}).catch(() => ({ codigo_invita: null, codigo_promo: codigoPromoValido(req.body.codigo_promo) }));   // 08/12: «Invita a un amigo»
   try {
     const [ins] = await pool.execute(
       'INSERT INTO solicitudes_presupuesto (servicios, detalle, telefono, correo, utm, origen, cuestionario, `token_cuestionario`, `asesor_preferido_id`, codigo_promo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -1745,11 +1749,12 @@ app.post('/api/presupuesto', async (req, res) => {
         conCuestionario ? JSON.stringify(cuestionario) : null,
         tokenCuest,
         Number.isInteger(Number(req.body.asesor_preferido)) && Number(req.body.asesor_preferido) > 0 ? Number(req.body.asesor_preferido) : null,
-        codigoPromoValido(req.body.codigo_promo),   // 06/11: solo códigos conocidos (PIZZA22)
+        codigos.codigo_promo,   // 06/11: solo códigos conocidos (PIZZA22); 08/12: los de «Invita a un amigo»
       ]
     );
     // 12/11: nombre y apellidos (la ficha «Tus datos»); y si es nuevo con la batería 1, «a medio camino» (aún sin aviso al equipo)
     await pool.execute('UPDATE solicitudes_presupuesto SET nombre = ?, apellidos = ? WHERE id = ?', [String(req.body.nombre || '').trim().slice(0, 80) || null, String(req.body.apellidos || '').trim().slice(0, 120) || null, ins.insertId]);
+    if (codigos.codigo_invita) await pool.execute('UPDATE solicitudes_presupuesto SET codigo_invita = ? WHERE id = ?', [codigos.codigo_invita, ins.insertId]);
     if (conCuestionario && await iniciarMedioCamino(ins.insertId, req.body, cuestionario)) return res.status(201).json({ ok: true, a_medio_camino: true });
     avisarCaptacion('📝 Nueva solicitud de presupuesto', conCuestionario ? 'Está en «Nuevas solicitudes» del panel.' : 'Está en «Nuevas solicitudes» (sin cuestionario por ahora).', { etiqueta: 'memo' });
     // 09/10: confirmación al cliente si dejó su correo; si no rellenó el
@@ -1757,7 +1762,7 @@ app.post('/api/presupuesto', async (req, res) => {
     if (correo && brevoActivo()) {
       const lista = Array.isArray(servicios) ? servicios : [String(servicios)];
       const enlaceCuest = (!conCuestionario && SITE_URL) ? `${SITE_URL}/empieza-aqui?completar=${ins.insertId}&clave=${tokenCuest}` : null;
-      const c = plantillaCorreo({
+      const c = plantillaCorreo({ cli: ['solicitud', { nombre: String((req.body || {}).nombre || '').trim(), servicios: lista.join(', ') }],
         titulo: 'Hemos recibido tu solicitud',
         parrafos: ['Hola:', 'Gracias por confiar en Acros. Hemos recibido tu solicitud de presupuesto para:',
           '<strong>' + lista.map(ESC_HTML).join('<br>') + '</strong>',
@@ -1766,7 +1771,7 @@ app.post('/api/presupuesto', async (req, res) => {
         boton: enlaceCuest ? { texto: 'Completar el cuestionario (1 min)', url: enlaceCuest } : null,
         nota: 'Si no has pedido tú este presupuesto, ignora este correo.',
       });
-      enviarCorreo(String(correo).trim(), 'Hemos recibido tu solicitud de presupuesto', c.html, c.texto)
+      enviarCorreo(String(correo).trim(), c.asunto || 'Hemos recibido tu solicitud de presupuesto', c.html, c.texto)
         .catch(err => console.error('Confirmación de solicitud no enviada:', err.message));
     }
     // Sin cuestionario: se devuelve con qué añadirlo luego desde la misma página
@@ -2572,8 +2577,8 @@ app.post(ruta('/publicar'), requiereSesionAsesor, async (req, res) => {
       const [p] = await conn.execute("SELECT token FROM propuestas WHERE cliente_id = ? AND estado = 'aceptada' ORDER BY id DESC LIMIT 1", [id]);
       if (!c.length || !c[0].correo) { aviso.motivo = 'El cliente no tiene correo.'; return; }
       if (!brevoActivo()) { aviso.motivo = 'El envío de correos no está activo.'; return; }
-      const t = plantillaCorreo({ titulo: 'Tu cartera está al día', parrafos: ['Hola' + (c[0].nombre ? ', ' + ESC_HTML(c[0].nombre) : '') + ':', 'Tu asesor ha revisado tus posiciones. Entra en «Mi cartera» para ver tu situación fiscal de este año con los precios más recientes.'], boton: p.length ? { texto: 'Ver mi cartera', url: enlaceArea('area', p[0].token) + '&vista=cartera' } : undefined });
-      await enviarCorreo(c[0].correo, 'Tu cartera está al día', t.html, t.texto, { desde: 'asesor' });
+      const t = plantillaCorreo({ cli: ['cartera_al_dia', { nombre: c[0].nombre }], titulo: 'Tu cartera está al día', parrafos: ['Hola' + (c[0].nombre ? ', ' + ESC_HTML(c[0].nombre) : '') + ':', 'Tu asesor ha revisado tus posiciones. Entra en «Mi cartera» para ver tu situación fiscal de este año con los precios más recientes.'], boton: p.length ? { texto: 'Ver mi cartera', url: enlaceArea('area', p[0].token) + '&vista=cartera' } : undefined });
+      await enviarCorreo(c[0].correo, t.asunto || 'Tu cartera está al día', t.html, t.texto, { desde: 'asesor' });
       aviso.correo = c[0].correo;
     }, 'Tu asesor ha revisado tu cartera. Entra en tu área de Acros para verla.');
     if (!porCorreo && !aviso.motivo) aviso.motivo = 'Ha elegido no recibir por correo los avisos de informes.';
@@ -3330,10 +3335,151 @@ function normalizarServiciosPropuesta(servicios, importeCentimosBody) {
   return { servicios, importe_centimos: importeCentimosBody };
 }
 
-app.post('/api/propuestas', requiereSesionAsesor, async (req, res) => {
+// ================================================================
+// 08/12/2026 (Bernardo): «PROPUESTAS PENDIENTES».
+// Las propuestas salen de lo que el cliente ha pedido, con su información cripto; nada de propuestas en blanco.
+// La lista de solicitudes que esperan propuesta la ve solo el jefe de equipo (y los administradores).
+// El IVA, en cuatro formas: sumar el 21 % (la de siempre), ya incluido, sin IVA o gratuito (acepta y empieza, sin pagar).
+// En la propuesta quedan la base, el IVA y los descuentos; importe_centimos sigue siendo lo que paga el cliente.
+// Redondeo: si el IVA va incluido, primero el total y después base = total / 1,21 (redondeada) e IVA = total − base.
+// ================================================================
+const IVA_MODOS = ['suma', 'incluido', 'sin', 'gratis'];
+const IVA_TIPO = 21;
+const PAGO_SIN_COSTE = 'sin_coste';   // marca del «pago» de una propuesta gratuita (abre lo mismo que un pago confirmado)
+let _propuestasIva = null;
+function asegurarPropuestasIva() {
+  return _propuestasIva || (_propuestasIva = (async () => {
+    await agregaColumnaSiFalta('propuestas', '`iva_modo`', 'VARCHAR(10) NULL');
+    await agregaColumnaSiFalta('propuestas', '`base_centimos`', 'INT NULL');
+    await agregaColumnaSiFalta('propuestas', '`iva_centimos`', 'INT NULL');
+    await agregaColumnaSiFalta('propuestas', '`descuentos`', 'TEXT NULL');
+    await agregaColumnaSiFalta('propuestas', '`solicitud_id`', 'INT NULL');
+  })().catch(e => { _propuestasIva = null; throw e; }));
+}
+function importesPropuesta(subtotal, modo, descuentos) {
+  const desc = (descuentos || []).reduce((a, d) => a + (Number(d.centimos) || 0), 0);
+  const neto = Math.max(0, subtotal - desc);
+  if (modo === 'gratis') return { subtotal: 0, descuento: 0, base: 0, iva: 0, total: 0 };
+  if (modo === 'sin') return { subtotal, descuento: desc, base: neto, iva: 0, total: neto };
+  if (modo === 'incluido') { const base = Math.round(neto * 100 / (100 + IVA_TIPO)); return { subtotal, descuento: desc, base, iva: neto - base, total: neto }; }
+  const iva = Math.round(neto * IVA_TIPO / 100);
+  return { subtotal, descuento: desc, base: neto, iva, total: neto + iva };
+}
+// Descuentos de una propuesta: los calcula siempre el servidor (nunca se fía de lo que mande el navegador).
+// 08/12: aquí entran la invitación («Te ha invitado …») y los códigos de promoción.
+let descuentosPropuesta = async (conn, ctx) => [];
+function descuentosDe(p) { try { const d = JSON.parse(p.descuentos || '[]'); return Array.isArray(d) ? d : []; } catch (e) { return []; } }
+// Lo que el Área necesita del IVA de una propuesta (null en las de antes del 08/12)
+function ivaParaCliente(p) {
+  if (!p || !p.iva_modo) return null;
+  return { modo: p.iva_modo, base_centimos: p.base_centimos, iva_centimos: p.iva_centimos, tipo: IVA_TIPO, descuentos: descuentosDe(p).filter(d => d.centimos > 0).map(d => ({ texto: d.textoCliente || d.texto, centimos: d.centimos })) };   // 08/12: el texto del cliente («Te ha invitado Ana…»); sin las líneas de 0 €
+}
+function textoImporteCorreo(centimos, modo) {
+  if (modo === 'gratis') return 'sin coste';
+  const eur = (centimos / 100).toFixed(2).replace('.', ',') + ' €';
+  return 'por <strong>' + ESC_HTML(eur) + '</strong>' + (modo === 'suma' || modo === 'incluido' ? ' (IVA incluido)' : '');
+}
+// Antes de crear la propuesta: la solicitud de la que sale (solo el jefe de equipo), el IVA y los importes
+async function propuestaIvaAntes(req, res, next) {
+  const b = req.body || {};
+  const conSol = b.solicitud_id !== undefined && b.solicitud_id !== null && b.solicitud_id !== '';
+  if (b.iva === undefined && !conSol) return next();   // como hasta el 08/12
+  try {
+    await asegurarPropuestasIva();
+    const modo = b.iva === undefined ? null : String(b.iva);
+    if (modo !== null && !IVA_MODOS.includes(modo)) return res.status(400).json({ error: 'El IVA no es válido' });
+    let sol = null;
+    if (conSol) {
+      if (!tieneRol(req, 'jefe')) return res.status(403).json({ error: 'Las propuestas de las solicitudes las prepara el jefe de equipo' });
+      const [f] = await pool.execute('SELECT * FROM solicitudes_presupuesto WHERE id = ?', [Number(b.solicitud_id)]);
+      if (!f.length) return res.status(404).json({ error: 'Solicitud no encontrada' });
+      sol = f[0];
+      if (sol.atendida) return res.status(409).json({ error: 'Esa solicitud ya está atendida' });
+      if (!String(b.correo || '').trim()) b.correo = sol.correo || '';
+      if (!String(b.telefono || '').trim() && sol.telefono) b.telefono = sol.telefono;
+    }
+    let info = null;
+    if (modo) {
+      const lista = Array.isArray(b.servicios) ? b.servicios : [];
+      if (!lista.length) return res.status(400).json({ error: 'Falta algún servicio' });
+      const objs = lista.map(s => typeof s === 'string' ? { id: s, precio_centimos: 0 } : s);
+      if (objs.some(s => !s || typeof s.id !== 'string' || !s.id.trim())) return res.status(400).json({ error: 'Algún servicio no es válido' });
+      if (modo !== 'gratis' && objs.some(s => !Number.isInteger(s.precio_centimos) || s.precio_centimos <= 0)) return res.status(400).json({ error: 'Pon el precio de cada servicio' });
+      const subtotal = modo === 'gratis' ? 0 : objs.reduce((a, s) => a + s.precio_centimos, 0);
+      const descuentos = modo === 'gratis' ? [] : await descuentosPropuesta(pool, { solicitud: sol, correo: String(b.correo || '').trim().toLowerCase(), subtotal, cuerpo: b, asesor: req.asesor });
+      const im = importesPropuesta(subtotal, modo, descuentos);
+      const oculto = b.desglose === false || modo === 'gratis';   // sin desglose: el cliente ve los servicios y solo el total
+      b.servicios = oculto ? objs.map(s => s.id) : objs.map(s => ({ id: s.id, precio_centimos: s.precio_centimos }));
+      b.importe_centimos = im.total;
+      info = { modo, base: im.base, iva: im.iva, total: im.total, subtotal, descuentos };
+    }
+    req.propuestaIva = { info, solicitud: sol };
+    next();
+  } catch (e) { console.error('Propuesta (IVA):', e.message); res.status(500).json({ error: 'No se pudo preparar la propuesta' }); }
+}
+// Ya creada (dentro de la misma transacción): IVA, descuentos, la solicitud de la que sale, y esa solicitud queda atendida
+async function propuestaIvaDespues(conn, req, propuestaId, servicios) {
+  const x = req.propuestaIva; if (!x) return;
+  if (x.info) await conn.execute('UPDATE propuestas SET iva_modo = ?, base_centimos = ?, iva_centimos = ?, descuentos = ? WHERE id = ?',
+    [x.info.modo, x.info.base, x.info.iva, x.info.descuentos.length ? JSON.stringify(x.info.descuentos) : null, propuestaId]);
+  if (x.info && typeof invitaTrasPropuesta === 'function') await invitaTrasPropuesta(conn, propuestaId, x.info.descuentos);   // 08/12: «Invita a un amigo»
+  if (x.solicitud) {
+    await conn.execute('UPDATE propuestas SET solicitud_id = ? WHERE id = ?', [x.solicitud.id, propuestaId]);
+    const nombres = (Array.isArray(servicios) ? servicios : []).map(s => { const id = typeof s === 'string' ? s : s.id; const t = Object.entries(TIPOS_SERVICIO).find(([k, d]) => k === id || d.legacy === id);
+      return t && t[1].nombre && typeof t[1].nombre.es === 'function' ? t[1].nombre.es('').replace(/\s*\(\)\s*$/, '').trim() : id; });
+    await conn.execute('UPDATE solicitudes_presupuesto SET atendida = 1, atendida_motivo = ?, atendida_en = NOW(), atendida_por_asesor_id = ? WHERE id = ?',
+      [('Propuesta enviada: ' + (nombres.join(', ') || 'sin servicios')).slice(0, 500), req.asesor.id, x.solicitud.id]);
+  }
+}
+// Al aceptar una propuesta gratuita: un «pago» de 0 € ya confirmado, para que se abra todo lo que abre un pago
+async function aceptarSinCoste(conn, p) {
+  if (!p || p.iva_modo !== 'gratis') return false;
+  const [ya] = await conn.execute("SELECT 1 FROM pagos WHERE propuesta_id = ? AND estado = 'confirmado' LIMIT 1", [p.id]);
+  if (!ya.length) await conn.execute("INSERT INTO pagos (propuesta_id, metodo, hash_transaccion, estado, confirmado_en) VALUES (?, 'otro', ?, 'confirmado', NOW())", [p.id, PAGO_SIN_COSTE]);
+  return true;
+}
+// Al corregir el importe de un encargo con desglose: el total que pagará, con su IVA y su descuento en proporción
+function totalCorregidoConIva(p, despues, total, conDesglose) {
+  if (!p || !p.iva_modo || p.iva_modo === 'gratis' || !conDesglose) return total;
+  const subtotal = despues.reduce((a, s) => a + (Number(s.precio_centimos) || 0), 0);
+  const descs = descuentosDe(p).map(d => d.porcentaje ? Object.assign({}, d, { centimos: Math.round(subtotal * d.porcentaje / 100) }) : d);
+  return importesPropuesta(subtotal, p.iva_modo, descs).total;
+}
+// Tras corregir el importe de un encargo: base e IVA al día
+async function recalcularIvaTrasCorregir(conn, propuestaId) {   // dentro de una transacción: sin ALTER (las columnas se crean al arrancar)
+  let p; try { [[p]] = await conn.execute('SELECT servicios, importe_centimos, iva_modo, descuentos FROM propuestas WHERE id = ?', [propuestaId]); } catch (e) { return; }
+  if (!p || !p.iva_modo || p.iva_modo === 'gratis') return;
+  let servs = []; try { servs = JSON.parse(p.servicios || '[]'); } catch (e) {}
+  let im;
+  if (servs.length && typeof servs[0] === 'object') {   // con desglose: los precios por servicio mandan, el descuento en proporción
+    const subtotal = servs.reduce((a, s) => a + (Number(s.precio_centimos) || 0), 0);
+    const descs = descuentosDe(p).map(d => d.porcentaje ? Object.assign({}, d, { centimos: Math.round(subtotal * d.porcentaje / 100) }) : d);
+    im = importesPropuesta(subtotal, p.iva_modo, descs);
+    await conn.execute('UPDATE propuestas SET importe_centimos = ?, base_centimos = ?, iva_centimos = ?, descuentos = ? WHERE id = ?', [im.total, im.base, im.iva, descs.length ? JSON.stringify(descs) : null, propuestaId]);
+  } else {   // sin desglose: el importe corregido es lo que paga
+    const total = p.importe_centimos, base = p.iva_modo === 'sin' ? total : Math.round(total * 100 / (100 + IVA_TIPO));
+    await conn.execute('UPDATE propuestas SET base_centimos = ?, iva_centimos = ? WHERE id = ?', [base, total - base, propuestaId]);
+  }
+}
+// La lista «Propuestas pendientes»: las solicitudes terminadas que esperan propuesta y cuántas personas siguen respondiendo
+app.get('/api/admin/propuestas-pendientes', requiereSesionAsesor, requiereRol('jefe'), async (req, res) => {
+  try {
+    await asegurarPropuestasIva();
+    const [filas] = await pool.execute(`SELECT s.*, (s.cliente_id IS NOT NULL AND EXISTS (SELECT 1 FROM propuestas p WHERE p.cliente_id = s.cliente_id AND p.estado = 'aceptada')
+        OR EXISTS (SELECT 1 FROM clientes c JOIN propuestas p ON p.cliente_id = c.id AND p.estado = 'aceptada' WHERE s.correo IS NOT NULL AND c.correo = LOWER(TRIM(s.correo)))) AS ya_cliente
+      FROM solicitudes_presupuesto s WHERE s.atendida = 0 AND (s.fase IS NULL OR s.fase = 'lista') ORDER BY s.creado_en`);
+    let respondiendo = 0;
+    try { const [[m]] = await pool.execute("SELECT COUNT(*) n FROM solicitudes_presupuesto WHERE atendida = 0 AND fase IN ('sin_cuenta', 'bateria2') AND creado_en > NOW() - INTERVAL 60 DAY"); respondiendo = Number(m.n); } catch (e) {}
+    res.json({ solicitudes: filas.map(s => Object.assign({}, s, { ya_cliente: !!Number(s.ya_cliente) })), respondiendo });
+  } catch (e) { console.error('Propuestas pendientes:', e.message); res.status(500).json({ error: 'No se ha podido cargar la lista' }); }
+});
+
+app.post('/api/propuestas', requiereSesionAsesor, propuestaIvaAntes, async (req, res) => {
   const { correo, telefono, servicios, importe_centimos } = req.body;
   const cobro = (req.body && req.body.cobro === 'despues') ? 'despues' : 'antes';   // 29/10: cobrar antes de empezar o pagar después
-  const normalizado = correo ? normalizarServiciosPropuesta(servicios, importe_centimos) : null;
+  const ivaP = req.propuestaIva && req.propuestaIva.info;   // 08/12: IVA en cuatro formas y gratuito
+  const normalizado = correo ? (ivaP && ivaP.modo === 'gratis' ? { servicios, importe_centimos: 0 } : normalizarServiciosPropuesta(servicios, importe_centimos)) : null;
+  if (normalizado && ivaP) normalizado.importe_centimos = ivaP.total;
   { const fuera = normalizado ? normalizado.servicios.map(x => typeof x === 'object' ? x.id : x).filter(id => !Object.entries(TIPOS_SERVICIO).some(([t, d]) => t === id || d.legacy === id)) : [];   // 26/11 (menor)
     if (fuera.length) return res.status(400).json({ error: 'Servicio que no está en el catálogo: ' + fuera.join(', ') }); }
   if (!correo || !normalizado) {
@@ -3370,6 +3516,7 @@ app.post('/api/propuestas', requiereSesionAsesor, async (req, res) => {
     );
     { const nota = String((req.body || {}).nota || '').trim().slice(0, 1500), pl = String((req.body || {}).nota_plantilla || '').slice(0, 40);   // 24/11: la nota de la carta
       if (nota) await conn.execute('UPDATE propuestas SET nota = ?, nota_plantilla = ? WHERE id = ?', [nota, pl || null, r.insertId]); }
+    await propuestaIvaDespues(conn, req, r.insertId, normalizado.servicios);   // 08/12: IVA, descuentos y la solicitud atendida
     const retirar = (Array.isArray(req.body.retirar) ? req.body.retirar : []).map(Number).filter(n => Number.isInteger(n) && n > 0 && n !== r.insertId);   // 21/10
     if (retirar.length) await conn.query("UPDATE propuestas SET estado = 'caducada', token_expira_en = NOW() WHERE id IN (?) AND cliente_id = ? AND estado = 'enviada'", [retirar, cliente.id]);
     await conn.commit();
@@ -3378,27 +3525,28 @@ app.post('/api/propuestas', requiereSesionAsesor, async (req, res) => {
       const importeTexto = (normalizado.importe_centimos / 100).toFixed(2) + ' €';
       const asesorP = await personaDeCliente(cliente.id).catch(() => null);
       const quienP = asesorP ? `${ESC_HTML(asesorP.nombre)}, tu asesor de Acros,` : 'Tu asesor de Acros';
-      const correoP = plantillaCorreo(enlace ? {
+      const correoP = plantillaCorreo(enlace ? { cli: [encargoAmpliado ? 'propuesta_ampliacion' : 'propuesta', { nombre: cliente.nombre, asesor: asesorP && asesorP.nombre, importe: ccH(textoImporteCorreo(normalizado.importe_centimos, ivaP ? ivaP.modo : null)), fecha: encargoAmpliado ? fechaLargaES(new Date(encargoAmpliado.creado_en)) : '' }],
         titulo: encargoAmpliado ? 'Ampliación de tu encargo' : 'Tu propuesta está lista',
         parrafos: [
           cliente.nombre ? `Hola, ${ESC_HTML(cliente.nombre)}:` : 'Hola:',
-          `${quienP} ha preparado ${encargoAmpliado ? 'una ampliación de tu encargo del ' + fechaLargaES(new Date(encargoAmpliado.creado_en)) + ' (solo lo que se añade)' : 'tu propuesta'}, por <strong>${ESC_HTML(importeTexto.replace('.', ','))}</strong>. Ábrela para ver qué incluye y, si te encaja, acéptala en un par de clics.`,
+          `${quienP} ha preparado ${encargoAmpliado ? 'una ampliación de tu encargo del ' + fechaLargaES(new Date(encargoAmpliado.creado_en)) + ' (solo lo que se añade)' : 'tu propuesta'}, ${textoImporteCorreo(normalizado.importe_centimos, ivaP ? ivaP.modo : null)}. Ábrela para ver qué incluye y, si te encaja, acéptala en un par de clics.`,
         ],
         boton: { texto: 'Entrar en mi área', url: enlace },
         nota: `La propuesta es válida 15 días: hasta el ${fechaLargaES(expira)}, incluido. Si tienes cualquier duda, escríbenos a <a href="mailto:hola@acrosfi.es" style="color:#A84C18;">hola@acrosfi.es</a> o llámanos al 668 17 00 20.`,
       } : {
         titulo: encargoAmpliado ? 'Ampliación de tu encargo' : 'Tu propuesta está lista',
-        parrafos: [cliente.nombre ? `Hola, ${ESC_HTML(cliente.nombre)}:` : 'Hola:', `${quienP} ha preparado ${encargoAmpliado ? 'una ampliación de tu encargo del ' + fechaLargaES(new Date(encargoAmpliado.creado_en)) + ' (solo lo que se añade)' : 'tu propuesta'}, por <strong>${ESC_HTML(importeTexto.replace('.', ','))}</strong>. Tu código de acceso es: <strong>${ESC_HTML(token)}</strong>`],
+        parrafos: [cliente.nombre ? `Hola, ${ESC_HTML(cliente.nombre)}:` : 'Hola:', `${quienP} ha preparado ${encargoAmpliado ? 'una ampliación de tu encargo del ' + fechaLargaES(new Date(encargoAmpliado.creado_en)) + ' (solo lo que se añade)' : 'tu propuesta'}, ${textoImporteCorreo(normalizado.importe_centimos, ivaP ? ivaP.modo : null)}. Tu código de acceso es: <strong>${ESC_HTML(token)}</strong>`],
         nota: `La propuesta es válida 15 días: hasta el ${fechaLargaES(expira)}, incluido.`,
       });
       try {
-        await enviarCorreo(correo, encargoAmpliado ? 'Ampliación de tu encargo de Acros' : 'Tu propuesta de Acros está lista', correoP.html, correoP.texto, { desde: 'asesor' });
+        await enviarCorreo(correo, correoP.asunto || (encargoAmpliado ? 'Ampliación de tu encargo de Acros' : 'Tu propuesta de Acros está lista'), correoP.html, correoP.texto, { desde: 'asesor' });
 
       } catch (err) {
         console.error('Error al enviar el correo de propuesta (Brevo):', err.response?.data || err.message);
       }
     }
-    res.status(201).json({ ok: true, propuesta_id: r.insertId, token, expira_en: expira.toISOString(), importe_centimos: normalizado.importe_centimos });
+    res.status(201).json({ ok: true, propuesta_id: r.insertId, token, expira_en: expira.toISOString(), importe_centimos: normalizado.importe_centimos,
+      iva: ivaP ? { modo: ivaP.modo, base_centimos: ivaP.base, iva_centimos: ivaP.iva, descuentos: ivaP.descuentos } : null });
   } catch (err) {
     await conn.rollback();
     console.error('Error al crear la propuesta:', err);
@@ -3426,7 +3574,7 @@ app.get('/api/propuestas/:token', async (req, res) => {
     if (!p) return res.status(404).json({ error: 'Propuesta no encontrada' });
     res.json({
       estado: p.estado, servicios: JSON.parse(p.servicios), importe_centimos: p.importe_centimos,
-      motivo_rechazo: p.motivo_rechazo, expira_en: p.token_expira_en,
+      motivo_rechazo: p.motivo_rechazo, expira_en: p.token_expira_en, iva: ivaParaCliente(p),
     });
   } finally {
     conn.release();
@@ -3465,6 +3613,7 @@ app.get('/api/propuestas/:token/estado', async (req, res) => {
       'FROM entregas e JOIN propuestas p2 ON p2.`id` = e.`propuesta_id` ' +
       'WHERE e.`cliente_id` = ? AND e.`id` = (SELECT MAX(e2.`id`) FROM entregas e2 WHERE e2.`propuesta_id` = e.`propuesta_id` AND e2.`servicio` = e.`servicio`) ' +
       'ORDER BY e.`subido_en` DESC', [p.cliente_id]);
+    await entregasConFrases(entregasCli);   // 08/12: las dos frases del Lector de Informes
     const asesorCli = await personaDeCliente(p.cliente_id, conn).catch(() => null);
     const [dispoTodas] = await conn.query('SELECT * FROM personas WHERE `activa` = 1 AND `atiende_clientes` = 1 ORDER BY `orden`, `id`');
     const [camb] = await conn.execute("SELECT `a_persona_id`, `creado_en` FROM cambios_asesor WHERE `cliente_id` = ? AND `estado` = 'pendiente' ORDER BY `id` DESC LIMIT 1", [p.cliente_id]);
@@ -3484,7 +3633,7 @@ app.get('/api/propuestas/:token/estado', async (req, res) => {
       entregas_anteriores: entregasCli.filter(e => e.propuesta_id !== p.id),
       cobro: p.cobro || 'antes', pago_confirmado: pagos.some(g => g.estado === 'confirmado'), plazo_pago: plazoPagoDe(p),
       correccion: await correccionPendiente(conn, p),   // 18/11
-      propuesta: { estado: p.estado, servicios: JSON.parse(p.servicios), importe_centimos: p.importe_centimos, motivo_rechazo: p.motivo_rechazo, expira_en: p.token_expira_en, creado_en: p.creado_en, inicio_inmediato_en: p.inicio_inmediato_en },
+      propuesta: { estado: p.estado, servicios: JSON.parse(p.servicios), importe_centimos: p.importe_centimos, motivo_rechazo: p.motivo_rechazo, expira_en: p.token_expira_en, creado_en: p.creado_en, inicio_inmediato_en: p.inicio_inmediato_en, iva: ivaParaCliente(p) },
       cliente: clientes[0] || null,
       pago: pagos[0] || null,
       tarjeta: stripeActivo(),   // 26/11: sin Stripe conectado, la tarjeta no aparece
@@ -3548,10 +3697,11 @@ app.post('/api/propuestas/:token/aceptar', async (req, res) => {
     // acaben los 14 días de desistimiento). Se guarda cuándo lo marcó.
     if (!(req.body && req.body.inicio_inmediato === true)) return res.status(400).json({ error: 'Para aceptar, marca la casilla de inicio inmediato del servicio' });
     await conn.execute('UPDATE propuestas SET estado = ?, `inicio_inmediato_en` = NOW(), `aceptada_en` = NOW() WHERE id = ?', ['aceptada', p.id]);
+    const sinCoste = await aceptarSinCoste(conn, p).catch(err => { console.error('Propuesta gratuita ' + p.id + ':', err.message); return false; });   // 08/12
     // 20/10: cada servicio contratado pasa a tener su ejercicio, plazo y estado (si falla, se completa al reiniciar)
     await crearServiciosDePropuesta(conn, p).catch(err => console.error('Servicios del encargo ' + p.id + ':', err.message));
     await heredarAlta(conn, Object.assign({}, p, { estado: 'aceptada' })).catch(err => console.error('Alta heredada del encargo ' + p.id + ':', err.message));   // 21/10
-    avisarCliente(p.cliente_id, '✅', 'un cliente ha aceptado su propuesta', 'El siguiente paso es su pago.', { etiqueta: 'white_check_mark' });
+    avisarCliente(p.cliente_id, '✅', 'un cliente ha aceptado su propuesta', sinCoste ? 'Es sin coste: ya puede seguir con su alta.' : 'El siguiente paso es su pago.', { etiqueta: 'white_check_mark' });
     res.json({ ok: true, estado: 'aceptada' });
   } finally {
     conn.release();
@@ -3673,6 +3823,7 @@ async function cerrarSiDevueltoEntero(conn, propuestaId, asesorId) {
   const [[p]] = await conn.execute('SELECT importe_centimos FROM propuestas WHERE id = ?', [propuestaId]);
   if (!p || await devueltoDe(conn, propuestaId) < Number(p.importe_centimos)) return false;
   await conn.execute("UPDATE pagos SET estado = 'devuelto' WHERE propuesta_id = ? AND estado = 'confirmado'", [propuestaId]);
+  await anularComisionesDePropuesta(conn, propuestaId);   // 08/12: «Invita a un amigo»
   const [svs] = await conn.execute("SELECT id FROM servicios_cliente WHERE propuesta_id = ? AND estado <> 'cancelado'", [propuestaId]);
   for (const x of svs) {
     await conn.execute("UPDATE servicios_cliente SET estado = 'cancelado', cerrado_en = NOW(), propuesto_en = NULL, propuesto_por = NULL WHERE id = ?", [x.id]);
@@ -3692,11 +3843,11 @@ async function correoDevolucion(devId) {
     const [[x]] = await conn.execute('SELECT d.importe_centimos, d.cliente_id, p.token, c.correo, c.nombre FROM devoluciones d JOIN propuestas p ON p.id = d.propuesta_id JOIN clientes c ON c.id = d.cliente_id WHERE d.id = ?', [devId]);
     if (!x || !x.correo) return 'sin_correo';
     const asesor = await personaDeCliente(x.cliente_id, conn).catch(() => null), enlace = enlaceArea('area', x.token), cuanto = eurosCorreo(x.importe_centimos);
-    const c = plantillaCorreo({ titulo: 'Te hemos devuelto ' + cuanto,
+    const c = plantillaCorreo({ cli: ['devolucion', { nombre: x.nombre, asesor: asesor && asesor.nombre, importe: ccB(cuanto) }], titulo: 'Te hemos devuelto ' + cuanto,
       parrafos: [x.nombre ? `Hola, ${ESC_HTML(x.nombre)}:` : 'Hola:', `Te hemos devuelto <strong>${cuanto}</strong> de tu encargo. Según cómo pagaste, puede tardar unos días en aparecer en tu cuenta.`,
         'Si tienes cualquier duda, ' + (asesor ? 'escribe a ' + ESC_HTML(asesor.nombre) : 'escríbenos') + ' desde tu área.'],
       boton: enlace ? { texto: 'Ir a mi área', url: enlace } : null });
-    await enviarCorreo(x.correo, 'Te hemos devuelto ' + cuanto, c.html, c.texto, { desde: 'asesor' });
+    await enviarCorreo(x.correo, c.asunto || ('Te hemos devuelto ' + cuanto), c.html, c.texto, { desde: 'asesor' });
     return 'enviado';
   } catch (err) { console.error('Correo de devolución no enviado:', err.message); return 'error'; } finally { conn.release(); }
 }
@@ -3764,6 +3915,7 @@ let tablasStripe = null;
 const asegurarStripe = () => tablasStripe || (tablasStripe = (async () => {
   await agregaColumnaSiFalta('pagos', 'stripe_sesion', 'VARCHAR(255) NULL');
   await agregaColumnaSiFalta('pagos', 'stripe_pi', 'VARCHAR(255) NULL');
+  await agregaColumnaSiFalta('pagos', 'stripe_prueba', 'TINYINT(1) NOT NULL DEFAULT 0');   // 09/12: pagado en las pruebas de Stripe (sin factura)
   await pool.query("CREATE TABLE IF NOT EXISTS stripe_sesiones (id VARCHAR(255) PRIMARY KEY, propuesta_id INT NOT NULL, importe_centimos INT NOT NULL, url TEXT NOT NULL, expira_en DATETIME NOT NULL, estado ENUM('abierta','pagada') NOT NULL DEFAULT 'abierta', creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, INDEX idx_ss_propuesta (propuesta_id))");
   await pool.query('CREATE TABLE IF NOT EXISTS stripe_eventos (id VARCHAR(255) PRIMARY KEY, tipo VARCHAR(80) NOT NULL, recibido_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)');
   await asegurarDevoluciones();
@@ -3816,8 +3968,8 @@ async function confirmarPagoStripe(s) {
     const [ya] = await conn.execute('SELECT id FROM pagos WHERE stripe_sesion = ?', [s.id]);
     if (ya.length) { await conn.commit(); return { estado: 'confirmado', pago_id: ya[0].id, nuevo: false }; }
     [otros] = await conn.execute("SELECT metodo, estado FROM pagos WHERE propuesta_id = ? AND estado IN ('autodeclarado', 'confirmado')", [p.id]);
-    const [r] = await conn.execute("INSERT INTO pagos (propuesta_id, metodo, estado, confirmado_en, stripe_sesion, stripe_pi, verificado_auto) VALUES (?, 'tarjeta', 'confirmado', ?, ?, ?, 1)",
-      [p.id, aSQLDatetime(ahora()), s.id, pi]);
+    const [r] = await conn.execute("INSERT INTO pagos (propuesta_id, metodo, estado, confirmado_en, stripe_sesion, stripe_pi, verificado_auto, stripe_prueba) VALUES (?, 'tarjeta', 'confirmado', ?, ?, ?, 1, ?)",
+      [p.id, aSQLDatetime(ahora()), s.id, pi, s.livemode === false ? 1 : 0]);
     pagoId = r.insertId;
     await conn.execute("UPDATE stripe_sesiones SET estado = 'pagada' WHERE id = ?", [s.id]);
     await conn.commit();
@@ -4038,13 +4190,13 @@ app.post('/api/admin/pagos/:id(\\d+)/rechazar', requiereSesionAsesor, requiereRo
       const METODO = { tarjeta: 'con tarjeta', bizum: 'por Bizum', transferencia: 'por transferencia', cripto: 'en cripto', otro: '' };
       const fecha = new Date(pg.creado_en).toLocaleDateString('es-ES', { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: 'Europe/Madrid' });
       const enlace = enlaceArea('area', pg.token);
-      const correo = plantillaCorreo({
+      const correo = plantillaCorreo({ cli: ['pago_no_llegado', { nombre: cl[0].nombre, asesor: asesor && asesor.nombre, metodo: METODO[pg.metodo] || '', fecha }],
         titulo: 'No nos ha llegado tu pago',
         parrafos: [cl[0].nombre ? `Hola, ${ESC_HTML(cl[0].nombre)}:` : 'Hola:', `${quien} no ha encontrado el pago ${METODO[pg.metodo] || ''} que nos indicaste el ${fecha}.`.replace(/\s+/g, ' '),
           motivo ? '<em>' + ESC_HTML(motivo) + '</em>' : '', 'Si ya lo hiciste, escríbele desde tu área y lo miráis juntos. Si no, puedes pagar desde allí cuando quieras.'].filter(Boolean),
         boton: enlace ? { texto: 'Ir a mi área', url: enlace } : null,
       });
-      enviarCorreo(cl[0].correo, 'No nos ha llegado tu pago', correo.html, correo.texto, { desde: 'asesor' }).catch(e => console.error('Correo de pago no llegado no enviado:', e.message));
+      enviarCorreo(cl[0].correo, correo.asunto || 'No nos ha llegado tu pago', correo.html, correo.texto, { desde: 'asesor' }).catch(e => console.error('Correo de pago no llegado no enviado:', e.message));
     }
     res.json({ ok: true, estado: 'rechazado' });
   } finally { conn.release(); }
@@ -5140,11 +5292,11 @@ app.post('/api/admin/diligencias/:id/resolver', requiereSesionAsesor, async (req
         }
         if (cl && cl.correo && brevoActivo()) {
           const enl = pp ? enlaceArea('area', pp.token) : null;
-          const c = plantillaCorreo({ titulo: 'Sobre tu encargo',
+          const c = plantillaCorreo({ cli: ['alta_no_aprobada', { nombre: cl.nombre, asesor: as && as.nombre, devolucion: pp && pp.pagado ? 'Te devolvemos lo que pagaste.' : '' }], titulo: 'Sobre tu encargo',
             parrafos: [cl.nombre ? `Hola, ${ESC_HTML(cl.nombre)}:` : 'Hola:', 'Hemos revisado tu alta y ahora mismo no cumples los requisitos para trabajar con nosotros.' + (pp && pp.pagado ? ' Te devolvemos lo que pagaste.' : ''),
               'Si crees que se trata de un error o quieres arreglarlo, ' + (as ? 'llama o escribe a ' + ESC_HTML(as.nombre) : 'llámanos o escríbenos') + '. Lo tienes todo en tu área.'],
             boton: enl ? { texto: 'Ir a mi área', url: enl } : null });
-          await enviarCorreo(cl.correo, 'Sobre tu encargo con Acros', c.html, c.texto, { desde: 'asesor' });
+          await enviarCorreo(cl.correo, c.asunto || 'Sobre tu encargo con Acros', c.html, c.texto, { desde: 'asesor' });
         }
       } catch (err) { console.error('Correo de alta no aprobada:', err.message); }
     }
@@ -5259,7 +5411,9 @@ app.get('/api/admin/clientes/:id', requiereSesionAsesor, async (req, res) => {
         `SELECT id, propuesta_id, servicio, nombre, urgente, estado, razon_rechazo, subido_en, creado_en, revisado_en, nombre_original, nombre_anterior, renombrado_en, (documento_ref IS NOT NULL) AS tiene_archivo,
            (SELECT COUNT(*) FROM llaves_documento l WHERE l.tipo = 'fiscal' AND l.objeto_id = documentos_fiscales.id AND l.asesor_id = ?) AS mi_llave
          FROM documentos_fiscales WHERE propuesta_id IN (?) ORDER BY creado_en`, [req.asesor.id, ids]);
-      [entregasF] = await conn.query('SELECT `id`, `propuesta_id`, `servicio`, `version`, `nombre_archivo`, `bytes`, `subido_en`, `estado`, `comentario`, `respondido_en` FROM entregas WHERE `propuesta_id` IN (?) ORDER BY `servicio`, `version` DESC', [ids]);
+      await asegurarLector().catch(() => {});   // 08/12: el Lector de Informes
+      [entregasF] = await conn.query('SELECT `id`, `propuesta_id`, `servicio`, `version`, `nombre_archivo`, `bytes`, `subido_en`, `estado`, `comentario`, `respondido_en`, `tipo`, `lectura`, `resumen`, `ensenado_en` FROM entregas WHERE `propuesta_id` IN (?) ORDER BY `servicio`, `version` DESC', [ids]);
+      await lectorParaFicha(entregasF);
     }
     let docVers = []; if (ids.length) [docVers] = await conn.query("SELECT v.id, v.documento_id, v.nombre_original, v.subido_en, v.estado_previo, v.razon_rechazo, v.reemplazado_en, (SELECT COUNT(*) FROM llaves_documento l WHERE l.tipo = 'fiscal_v' AND l.objeto_id = v.id AND l.asesor_id = ?) AS mi_llave FROM documentos_versiones v JOIN documentos_fiscales d ON d.id = v.documento_id WHERE d.propuesta_id IN (?) ORDER BY v.id", [req.asesor.id, ids]);
     let devols = []; if (ids.length) { await asegurarStripe(); [devols] = await conn.query('SELECT id, pago_id, propuesta_id, importe_centimos, motivo, origen, estado, creado_en, hecha_en, stripe_refund, nota FROM devoluciones WHERE propuesta_id IN (?) ORDER BY id', [ids]); }
@@ -5429,6 +5583,7 @@ app.post('/api/propuestas/:token/documentos-nuevo', async (req, res) => {
       [p.cliente_id, p.id, servicio, nombre, clave, b.iv, b.clave_cifrada, b.tipo_mime || 'application/octet-stream', aSQLDatetime(ahora()), String(b.nombre_original || '').slice(0, 255) || null]);
     avisarCliente(p.cliente_id, '📄', 'un cliente ha subido un documento', 'Revísalo en «Documentos fiscales pendientes de revisión».', { etiqueta: 'page_facing_up' });
     if (huella) await conn.execute('UPDATE documentos_fiscales SET huella_sha256 = ?, tamano_original = ? WHERE id = ?', [huella, Number(b.tamano_original) || null, r.insertId]);
+    proponerPlataformaDeArchivo(p.cliente_id, b.entidad, String(b.tipo_doc || ''), nombre).catch(e => console.error('Propuesta de plataforma por archivo:', e.message));   // 04/12
     res.status(201).json({ ok: true, id: r.insertId, subidas_hoy: await subidasDeHoy(conn, p.cliente_id), limite: LIMITE_SUBIDAS_DIA, duplicado });
   } finally { conn.release(); }
 });
@@ -5813,7 +5968,7 @@ app.post('/api/propuestas/:token/sesion', async (req, res) => {
 // Cada guardado comprueba la versión de partida (dos personas editando a
 // la vez no se pisan: la segunda recibe un aviso y recarga).
 // ================================================================
-const CLAVES_WEB = ['marca', 'catalogo'];
+const CLAVES_WEB = ['marca', 'catalogo', 'textos', 'contacto', 'colaboradoras'];   // 08/12: «Contacto» y «Colaboradoras»   // 06/12: «textos», lo escrito en «Editar la web»
 const HISTORIAL_WEB_MAX = 30;
 const TIPOS_IMAGEN_WEB = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/svg+xml': 'svg' };
 const MAX_BYTES_IMAGEN_WEB = 600 * 1024;
@@ -5873,7 +6028,7 @@ function validarCatalogoWeb(d) {
     if (!o.fin || isNaN(fin.getTime())) throw errorWeb('Falta la fecha de fin de la oferta de «' + id + '»');
     ofertas[id] = { descuento, fin: fin.toISOString() };
   });
-  return { destacados, ofertas };
+  return { destacados, ofertas, precios: limpiarPreciosWeb(d.precios) };   // 08/12: precios «desde»
 }
 async function imagenesExistenWeb(conn, ids) {
   const unicos = [...new Set(ids.filter(Boolean))];
@@ -5910,7 +6065,8 @@ async function guardarContenidoWeb(conn, clave, datos, versionBase, asesorId) {
   }
 }
 async function validarContenidoWeb(conn, clave, datos) {
-  const limpio = clave === 'marca' ? validarMarcaWeb(datos) : validarCatalogoWeb(datos);
+  const limpio = clave === 'marca' ? validarMarcaWeb(datos) : clave === 'textos' ? validarTextosWeb(datos) : clave === 'contacto' ? validarContactoWeb(datos) : clave === 'colaboradoras' ? validarColaboradorasWeb(datos) : validarCatalogoWeb(datos);
+  if (clave === 'colaboradoras') await colaboradorasEnCatalogo(limpio);   // 08/12
   if (clave === 'marca' && !(await imagenesExistenWeb(conn, [limpio.logo, ...limpio.equipo.map(p => p.foto)]))) {
     throw errorWeb('Alguna imagen no está subida. Vuelve a elegirla.');
   }
@@ -5922,7 +6078,7 @@ app.get('/api/web/contenido', async (req, res) => {
   const conn = await pool.getConnection();
   try {
     const [filas] = await conn.execute('SELECT clave, datos, version FROM web_contenido');
-    const salida = { marca: null, catalogo: null, versiones: {} };
+    const salida = { marca: null, catalogo: null, textos: null, contacto: null, colaboradoras: null, versiones: {} };
     filas.forEach(f => {
       if (!CLAVES_WEB.includes(f.clave)) return;
       try { salida[f.clave] = JSON.parse(f.datos); salida.versiones[f.clave] = f.version; } catch (e) { /* fila corrupta: se ignora */ }
@@ -5940,6 +6096,8 @@ app.get('/api/web/contenido', async (req, res) => {
         return { persona_id: q.id, nombre: q.nombre, foto: q.foto, puesto: { es: q.puesto_es || '', en: q.puesto_en || '' }, bio: { es: q.bio_es || '', en: q.bio_en || '' } };
       }).filter(Boolean);
     }
+    if (salida.catalogo) salida.catalogo = Object.assign({}, salida.catalogo, { precios: preciosPublicos(salida.catalogo.precios) });
+    if (salida.colaboradoras) salida.colaboradoras = await colaboradorasPublicas(salida.colaboradoras);   // 08/12: con el logo del catálogo   // 08/12: solo lo que se ve, sin notas
     res.set('Cache-Control', 'no-cache'); // el navegador revalida siempre (ETag), así los cambios se ven al momento
     res.json(salida);
   } catch (err) {
@@ -5998,8 +6156,11 @@ app.put('/api/admin/web/:clave', requiereSesionAsesor, requiereRol('marketing'),
   const conn = await pool.getConnection();
   try {
     const limpio = await validarContenidoWeb(conn, clave, cuerpo.datos);
+    if (clave === 'catalogo' && await preciosSinPermiso(req, limpio, cuerpo.version_base)) return res.status(403).json({ error: 'Los precios solo los cambia un administrador.' });   // 08/12
     const r = await guardarContenidoWeb(conn, clave, limpio, cuerpo.version_base, req.asesor.id);
     if (r.conflicto) return res.status(409).json({ error: 'Alguien ha guardado cambios mientras editabas. Recarga para ver la versión actual.', version_actual: r.versionActual });
+    if (clave === 'textos') invalidarTextosWeb();   // 06/12: el blog sale con lo nuevo al momento
+    if (clave === 'contacto') await cargarContacto();   // 08/12: los correos y lo demás, con el número nuevo al momento
     res.json({ ok: true, version: r.version, datos: limpio });
   } catch (err) {
     if (err.esValidacion) return res.status(400).json({ error: err.message });
@@ -6017,6 +6178,7 @@ app.put('/api/admin/web/:clave', requiereSesionAsesor, requiereRol('marketing'),
 // estructurada (el panel pone las palabras y los nombres de servicio).
 // ================================================================
 function cambiosWeb(clave, antes, despues) {
+  if (clave === 'contacto' || clave === 'colaboradoras') return cambiosContactoWeb(clave, antes, despues);   // 08/12
   const a = antes && typeof antes === 'object' ? antes : {}, d = despues && typeof despues === 'object' ? despues : {};
   const cambios = [];
   const igual = (x, y) => JSON.stringify(x === undefined ? null : x) === JSON.stringify(y === undefined ? null : y);
@@ -6039,6 +6201,13 @@ function cambiosWeb(clave, antes, despues) {
     const comunes = [...ed.keys()].filter(k => ea.has(k)), ordenAntes = [...ea.keys()].filter(k => ed.has(k));
     if (!igual(comunes, ordenAntes)) cambios.push({ k: 'equipo_orden' });
     if (!igual(a.equipo_titulo, d.equipo_titulo) || !igual(a.equipo_subtitulo, d.equipo_subtitulo)) cambios.push({ k: 'equipo_textos' });
+  } else if (clave === 'textos') {   // 06/12: «Editar la web»
+    const ta = a.textos || {}, td = d.textos || {}, plano = h => twPlano(h).slice(0, 160), tiene = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+    for (const k of Object.keys(td)) if (!tiene(ta, k) || ta[k] !== td[k]) cambios.push({ k: 'texto', clave: k, antes: tiene(ta, k) ? plano(ta[k]) : null, despues: plano(td[k]) });
+    for (const k of Object.keys(ta)) if (!tiene(td, k)) cambios.push({ k: 'texto_quita', clave: k, antes: plano(ta[k]) });
+    const sa = a.secciones || {}, sd = d.secciones || {};
+    for (const g of new Set([...Object.keys(sa), ...Object.keys(sd)])) if (!igual(sa[g], sd[g])) cambios.push({ k: 'bloques', grupo: g });
+    if (cambios.length > 40) cambios.splice(40, cambios.length - 40, { k: 'mas', n: cambios.length - 40 });
   } else {
     const da = new Set(a.destacados || []), dd = new Set(d.destacados || []);
     for (const id of dd) if (!da.has(id)) cambios.push({ k: 'dest_alta', id });
@@ -6049,6 +6218,15 @@ function cambiosWeb(clave, antes, despues) {
       else if (oa[id].descuento !== od[id].descuento || oa[id].fin !== od[id].fin) cambios.push({ k: 'oferta_cambia', id, antes: { descuento: oa[id].descuento, fin: oa[id].fin }, despues: { descuento: od[id].descuento, fin: od[id].fin } });
     }
     for (const id of Object.keys(oa)) if (!od[id]) cambios.push({ k: 'oferta_baja', id });
+    const pa = a.precios || {}, pd = d.precios || {};   // 08/12: precios «desde»
+    if (!!pa.activo !== !!pd.activo) cambios.push({ k: 'precios_activo', activo: !!pd.activo });
+    const spa = pa.servicios || {}, spd = pd.servicios || {};
+    for (const id of new Set([...Object.keys(spa), ...Object.keys(spd)])) {
+      const x = spa[id] || {}, y = spd[id] || {};
+      if ((x.desde_centimos || null) !== (y.desde_centimos || null)) cambios.push({ k: 'precio', id, antes: x.desde_centimos || null, despues: y.desde_centimos || null });
+      if ((x.ve !== false) !== (y.ve !== false)) cambios.push({ k: 'precio_ve', id, ve: y.ve !== false });
+      if ((x.nota || '') !== (y.nota || '')) cambios.push({ k: 'precio_nota', id, nota: y.nota || '' });
+    }
   }
   return cambios.length ? cambios : [{ k: 'sin_cambios' }];
 }
@@ -6093,8 +6271,11 @@ app.post('/api/admin/web/:clave/restaurar', requiereSesionAsesor, requiereRol('m
     const [filas] = await conn.execute('SELECT datos FROM web_contenido_historial WHERE clave = ? AND version = ?', [clave, Number(cuerpo.version)]);
     if (!filas.length) return res.status(404).json({ error: 'Esa versión ya no está en el historial' });
     const limpio = await validarContenidoWeb(conn, clave, JSON.parse(filas[0].datos));
+    if (clave === 'catalogo' && await preciosSinPermiso(req, limpio, cuerpo.version_base)) return res.status(403).json({ error: 'Esa versión cambia los precios, y los precios solo los cambia un administrador.' });   // 08/12
     const r = await guardarContenidoWeb(conn, clave, limpio, cuerpo.version_base, req.asesor.id);
     if (r.conflicto) return res.status(409).json({ error: 'Alguien ha guardado cambios mientras tanto. Recarga y vuelve a intentarlo.', version_actual: r.versionActual });
+    if (clave === 'textos') invalidarTextosWeb();   // 06/12: el blog sale con lo nuevo al momento
+    if (clave === 'contacto') await cargarContacto();   // 08/12: los correos y lo demás, con el número nuevo al momento
     res.json({ ok: true, version: r.version, datos: limpio });
   } catch (err) {
     if (err.esValidacion) return res.status(400).json({ error: err.message });
@@ -6452,7 +6633,7 @@ async function ajustesFacturacion() {
 app.get('/api/admin/facturacion', requiereSesionAsesor, requiereRol('admin'), async (req, res) => {
   try {
     const d = await ajustesFacturacion(), clave = process.env.STRIPE_SECRET_KEY || '';
-    res.json(Object.assign(d, { quipu: { conectado: !!(process.env.QUIPU_APP_ID && process.env.QUIPU_APP_SECRET) }, stripe: { conectado: !!clave, modo: /^(sk|rk)_live_/.test(clave) ? 'real' : 'pruebas', webhook: !!process.env.STRIPE_WEBHOOK_SECRET }, facturas: [] }));
+    res.json(Object.assign(d, { quipu: { conectado: !!(process.env.QUIPU_APP_ID && process.env.QUIPU_APP_SECRET) }, stripe: { conectado: !!clave, modo: /^(sk|rk)_live_/.test(clave) ? 'real' : 'pruebas', webhook: !!process.env.STRIPE_WEBHOOK_SECRET }, facturas: await facturasParaPanel() }, { quipu: await quipuEstadoPanel() }));
   } catch (e) { console.error('Facturación:', e.message); res.status(500).json({ error: 'No se pudieron leer los ajustes de facturación' }); }
 });
 app.put('/api/admin/facturacion', requiereSesionAsesor, requiereRol('admin'), async (req, res) => {
@@ -6466,7 +6647,7 @@ app.put('/api/admin/facturacion', requiereSesionAsesor, requiereRol('admin'), as
   if (!Number.isInteger(n) || n < 1 || n > 999999) return res.status(400).json({ error: 'El próximo número no es válido' });
   emisor.nif = emisor.nif.replace(/[\s-]/g, '').toUpperCase();
   try {
-    for (const [k, v] of [['fac_emisor', JSON.stringify(emisor)], ['fac_serie', s1], ['fac_serie_rect', s2], ['fac_siguiente', String(n)]])
+    for (const [k, v] of [['fac_emisor', JSON.stringify(emisor)], ['fac_serie', s1], ['fac_serie_rect', s2], ['fac_siguiente', String(n)], ['fac_anio', hoyMadridISO().slice(0, 4)]])
       await pool.execute('INSERT INTO ajustes (clave, valor) VALUES (?, ?) ON DUPLICATE KEY UPDATE valor = VALUES(valor)', [k, v]);
     res.json(Object.assign({ ok: true }, await ajustesFacturacion()));
   } catch (e) { console.error('Facturación:', e.message); res.status(500).json({ error: 'No se pudo guardar' }); }
@@ -6982,19 +7163,19 @@ app.post('/api/admin/cambios-asesor/:id/resolver', requiereSesionAsesor, requier
     if (cambio.correo && brevoActivo()) {
       const actual = await personaDeCliente(cambio.cliente_id, conn);
       const enlace = SITE_URL ? `${SITE_URL}/area?login=1` : null;
-      const c = plantillaCorreo(accion === 'aceptar' ? {
+      const c = plantillaCorreo(accion === 'aceptar' ? { cli: ['cambio_asesor_si', { nombre: cambio.cliente_nombre, asesor: ccB(destino.nombre) }],
         titulo: `${destino.nombre} es tu nuevo asesor`,
         parrafos: [cambio.cliente_nombre ? `Hola, ${ESC_HTML(cambio.cliente_nombre)}:` : 'Hola:', `Hemos atendido tu petición: a partir de ahora te atenderá <strong>${ESC_HTML(destino.nombre)}</strong>. Tu documentación, tus mensajes y tus informes siguen donde estaban.`],
         hilo: hiloCambioAsesor(cambio, destino, respuesta),
         boton: enlace ? { texto: 'Ir a mi área', url: enlace } : null,
-      } : {
+      } : { cli: ['cambio_asesor_no', { nombre: cambio.cliente_nombre, asesor: actual ? ccB(actual.nombre) : '' }],
         titulo: 'Sobre tu cambio de asesor',
         parrafos: [cambio.cliente_nombre ? `Hola, ${ESC_HTML(cambio.cliente_nombre)}:` : 'Hola:', `Por ahora no hemos podido hacer el cambio que pediste${actual ? ` y seguirá atendiéndote <strong>${ESC_HTML(actual.nombre)}</strong>` : ''}.`],
         hilo: hiloCambioAsesor(cambio, destino, respuesta),
         nota: 'Si quieres comentarlo, escríbenos desde tu área o llámanos al 668 17 00 20.',
         boton: enlace ? { texto: 'Ir a mi área', url: enlace } : null,
       });
-      enviarCorreo(cambio.correo, accion === 'aceptar' ? `${destino.nombre} es tu nuevo asesor de Acros` : 'Sobre tu cambio de asesor en Acros', c.html, c.texto, { desde: 'asesor' }).catch(err => console.error('Correo de cambio de asesor no enviado:', err.message));
+      enviarCorreo(cambio.correo, c.asunto || (accion === 'aceptar' ? `${destino.nombre} es tu nuevo asesor de Acros` : 'Sobre tu cambio de asesor en Acros'), c.html, c.texto, { desde: 'asesor' }).catch(err => console.error('Correo de cambio de asesor no enviado:', err.message));
     }
     res.json({ ok: true });
   } finally { conn.release(); }
@@ -7256,13 +7437,13 @@ async function enviarRecordatoriosValoracion() {
       const asesor = await personaDeCliente(f.cliente_id, conn).catch(() => null);
       const quien = asesor ? asesor.nombre : 'tu asesor';
       const enlace = SITE_URL ? `${SITE_URL}/area?login=1` : null;
-      const c = plantillaCorreo({
+      const c = plantillaCorreo({ cli: ['valoracion', { nombre: f.nombre, asesor: asesor && asesor.nombre }],
         titulo: `¿Qué tal con ${quien}?`,
         parrafos: [f.nombre ? `Hola, ${ESC_HTML(f.nombre)}:` : 'Hola:', `Hace unos días terminamos tu encargo. Si tienes un minuto, nos ayudaría mucho saber qué tal te ha atendido ${ESC_HTML(quien)}: son tres preguntas de estrellas.`],
         boton: enlace ? { texto: 'Valorar en un minuto', url: enlace } : null,
         nota: 'Es el único recordatorio que te enviaremos.',
       });
-      notificarCliente(conn, f.cliente_id, 'recordatorios', () => enviarCorreo(f.correo, `¿Qué tal con ${quien}?`, c.html, c.texto, { desde: 'asesor' }),
+      notificarCliente(conn, f.cliente_id, 'recordatorios', () => enviarCorreo(f.correo, c.asunto || `¿Qué tal con ${quien}?`, c.html, c.texto, { desde: 'asesor' }),
         `Acros: hace unos días terminamos tu encargo. ¿Nos cuentas qué tal te ha atendido ${quien}? Son tres preguntas.` + (enlace ? ' ' + enlace : ''))
         .catch(err => console.error('Recordatorio de valoración no enviado:', err.message));
     }
@@ -7332,7 +7513,7 @@ app.post('/api/admin/propuestas/:id/entregas', requiereSesionAsesor, async (req,
       const enlace = SITE_URL ? `${SITE_URL}/area?login=1` : null;
       const asesorE = await personaDeCliente(p.cliente_id, conn).catch(() => null);
       const quienE = asesorE ? ESC_HTML(asesorE.nombre) : 'Tu asesor';
-      const c = plantillaCorreo({
+      const c = plantillaCorreo({ cli: [version > 1 ? 'informe_corregido' : 'informe_listo', { nombre: p.cliente_nombre, asesor: asesorE && asesorE.nombre, siguiente: pagadoE ? 'Descárgalo, revísalo y, si todo está bien, dale el visto bueno con un clic. Si algo no te cuadra, cuéntaselo desde ahí mismo.' : 'Podrás abrirlo en cuanto confirmemos tu pago; lo tienes en «Tareas pendientes», dentro de tu área.' }],
         titulo: version > 1 ? 'Tu informe corregido está listo' : 'Tu informe está listo',
         parrafos: [p.cliente_nombre ? `Hola, ${ESC_HTML(p.cliente_nombre)}:` : 'Hola:',
           (version > 1 ? `${quienE} ha subido la versión corregida de tu informe.` : `${quienE} ha terminado tu informe y ya lo tienes en tu área de cliente.`) +
@@ -7342,13 +7523,14 @@ app.post('/api/admin/propuestas/:id/entregas', requiereSesionAsesor, async (req,
         nota: 'Por tu privacidad, el informe no viaja por correo: está guardado en tu área y podrás descargarlo siempre que lo necesites.',
       });
       try {
-        const porCorreo = await notificarCliente(conn, p.cliente_id, 'informes', () => enviarCorreo(p.correo, version > 1 ? 'Tu informe corregido de Acros está listo' : 'Tu informe de Acros está listo', c.html, c.texto, { desde: 'asesor' }),
+        const porCorreo = await notificarCliente(conn, p.cliente_id, 'informes', () => enviarCorreo(p.correo, c.asunto || (version > 1 ? 'Tu informe corregido de Acros está listo' : 'Tu informe de Acros está listo'), c.html, c.texto, { desde: 'asesor' }),
           'Acros: ' + (version > 1 ? 'tu informe corregido está listo' : 'tu informe está listo') + ' en tu área de cliente.' + (enlace ? ' ' + enlace : ''));
         correo = porCorreo ? 'enviado' : 'desactivado_por_cliente';
       }
       catch (err) { console.error('Correo de entrega no enviado:', err.message); correo = 'fallo'; }
     }
-    res.status(201).json({ ok: true, id: r.insertId, version, servicio: serv, correo });
+    const lectura = await lectorTrasSubir(r.insertId, buffer, tipo, nombreArch);   // 08/12: el Lector de Informes
+    res.status(201).json({ ok: true, id: r.insertId, version, servicio: serv, correo, lectura });
   } finally { conn.release(); }
 });
 async function enviarArchivoEntrega(res, e) {
@@ -7447,13 +7629,13 @@ async function enviarAvisosChatPendientes() {
       const enlace = SITE_URL ? `${SITE_URL}/area?login=1` : null;
       try {
         const asesorC = await personaDeCliente(f.cliente_id, conn).catch(() => null);
-        const correoC = plantillaCorreo({
+        const correoC = plantillaCorreo({ cli: ['mensaje_asesor', { asesor: asesorC && asesorC.nombre }],
           titulo: asesorC ? `${asesorC.nombre} te ha escrito` : 'Tienes un mensaje de tu asesor',
           parrafos: ['Hola:', (asesorC ? `${ESC_HTML(asesorC.nombre)}, tu asesor de Acros,` : 'Tu asesor de Acros') + ' te ha escrito en tu área de cliente. Por tu privacidad, los mensajes no viajan por correo: entra para leerlo y contestarle.'],
           boton: enlace ? { texto: 'Leer el mensaje', url: enlace } : null,
           nota: enlace ? null : 'Entra en tu área de cliente desde acrosfi.es para leerlo.',
         });
-        await notificarCliente(conn, f.cliente_id, 'mensajes', () => enviarCorreo(f.correo, asesorC ? `${asesorC.nombre}, tu asesor de Acros, te ha escrito` : 'Tu asesor de Acros te ha escrito', correoC.html, correoC.texto, { desde: 'asesor' }),
+        await notificarCliente(conn, f.cliente_id, 'mensajes', () => enviarCorreo(f.correo, correoC.asunto || (asesorC ? `${asesorC.nombre}, tu asesor de Acros, te ha escrito` : 'Tu asesor de Acros te ha escrito'), correoC.html, correoC.texto, { desde: 'asesor' }),
           'Acros: ' + (asesorC ? asesorC.nombre : 'tu asesor') + ' te ha escrito en tu área de cliente.' + (enlace ? ' ' + enlace : ''));
       } catch (err) {
         console.error('Correo de aviso de chat no enviado (encargo ' + f.propuesta_id + '):', err.message);
@@ -7504,7 +7686,7 @@ async function enviarAvisosDocumentosPendientes() {
         '<strong>' + docs.map(d => ESC_HTML(d.nombre) + (d.urgente ? ' (urgente)' : '')).join('<br>') + '</strong>');
       parrafos.push('Súbelos desde tu área de cliente; viajan y se guardan cifrados.');
       const soloRech = !docs.length, n = docs.length + rech.length;
-      const c = plantillaCorreo({
+      const c = plantillaCorreo({ cli: [soloRech ? 'documentos_rechazados' : 'documentos', { nombre: f.cliente_nombre, asesor: asesorD && asesorD.nombre, documentos: rech.length === 1 ? 'un documento' : 'unos documentos' }],
         titulo: soloRech ? (rech.length === 1 ? 'Vuelve a subir un documento' : 'Vuelve a subir unos documentos') : (asesorD ? `${asesorD.nombre} necesita documentación` : 'Tu asesor necesita documentación'),
         parrafos,
         boton: enlace ? { texto: 'Subir documentación', url: enlace } : null,
@@ -7512,7 +7694,7 @@ async function enviarAvisosDocumentosPendientes() {
       });
       const asunto = soloRech ? (asesorD ? `${asesorD.nombre}, tu asesor de Acros, necesita que vuelvas a subir ` : 'Tu asesor de Acros necesita que vuelvas a subir ') + (rech.length === 1 ? 'un documento' : 'unos documentos')
         : (asesorD ? `${asesorD.nombre}, tu asesor de Acros, necesita documentación` : 'Tu asesor de Acros necesita documentación');
-      try { await notificarCliente(conn, f.cliente_id, 'documentos', () => enviarCorreo(f.correo, asunto, c.html, c.texto, { desde: 'asesor' }),
+      try { await notificarCliente(conn, f.cliente_id, 'documentos', () => enviarCorreo(f.correo, c.asunto || asunto, c.html, c.texto, { desde: 'asesor' }),
         'Acros: ' + (asesorD ? asesorD.nombre : 'tu asesor') + (soloRech ? ' necesita que vuelvas a subir ' + (rech.length === 1 ? 'un documento' : rech.length + ' documentos') : ' necesita ' + (n === 1 ? 'un documento' : n + ' documentos')) + ' para seguir con tu encargo. Súbelos desde tu área.' + (enlace ? ' ' + enlace : '')); }
       catch (err) { console.error('Correo de documentación pedida no enviado:', err.message); }
     }
@@ -7523,6 +7705,8 @@ async function enviarAvisosDocumentosPendientes() {
 // 26/11 (Vikn, M8): al confirmar un pago, SIEMPRE un correo al cliente («para que esté tranquilo»), con lo que le toca después
 const eurosCorreo = c => { const n = Math.round(Number(c) || 0), e = Math.floor(n / 100), r = n % 100; return String(e).replace(/\B(?=(\d{3})+(?!\d))/g, '.') + (r ? ',' + String(r).padStart(2, '0') : '') + ' €'; };
 async function correoPagoConfirmado(pagoId) {
+  comisionPorPago(pagoId);   // 08/12: «Invita a un amigo»
+  facturaPorPago(pagoId);   // 08/12: la factura, en Quipu
   if (!brevoActivo()) return;
   const conn = await pool.getConnection();
   try {
@@ -7535,13 +7719,13 @@ async function correoPagoConfirmado(pagoId) {
       !e.alta ? (e.informes > 0 ? 'Te queda completar tu alta: son unos minutos y lo tienes en «Tareas pendientes».' : 'Lo siguiente es completar tu alta: son unos minutos y lo tienes en «Tareas pendientes», dentro de tu área.') : '',
       e.alta && !(e.informes > 0) ? quien + ' ya está con tu encargo. Te avisaremos en cuanto haya novedades.' : ''].filter(Boolean).join(' ') || null;
     const enlace = enlaceArea('area', x.token);
-    const c = plantillaCorreo({
+    const c = plantillaCorreo({ cli: ['pago_recibido', { nombre: x.nombre, importe: ccB(eurosCorreo(x.importe_centimos)), asesor: asesor && asesor.nombre }],
       titulo: 'Hemos recibido tu pago',
       parrafos: [x.nombre ? `Hola, ${ESC_HTML(x.nombre)}:` : 'Hola:', `Hemos recibido tu pago de <strong>${eurosCorreo(x.importe_centimos)}</strong>. Todo en orden.`,
         x.cripto_cotizacion && CRIPTO_REDES[x.red] && CRIPTO_MONEDAS[x.moneda_cripto] ? `Recibo del pago: ${ESC_HTML(String(x.importe_cripto).replace('.', ','))} ${CRIPTO_MONEDAS[x.moneda_cripto].sim} por la red ${CRIPTO_REDES[x.red].nombre}, verificado en la cadena. Transacción: ${ESC_HTML(x.hash_transaccion)}` : null, sig].filter(Boolean),
       boton: enlace ? { texto: 'Ir a mi área', url: enlace } : null,
     });
-    await enviarCorreo(x.correo, 'Hemos recibido tu pago', c.html, c.texto, { desde: 'asesor' });
+    await enviarCorreo(x.correo, c.asunto || 'Hemos recibido tu pago', c.html, c.texto, { desde: 'asesor' });
   } catch (err) { console.error('Correo de pago confirmado no enviado:', err.message); } finally { conn.release(); }
 }
 // 26/11 (Vikn, M8): propuesta sin responder que caduca en 3 días o menos: un aviso, una sola vez
@@ -7560,13 +7744,13 @@ async function avisarPropuestasPorCaducar() {
       if (!x.correo || !brevoActivo()) continue;
       const asesor = await personaDeCliente(x.cliente_id, conn).catch(() => null), quien = asesor ? ESC_HTML(asesor.nombre) : 'tu asesor';
       const enlace = enlaceArea('area', x.token), fecha = fechaLargaES(x.token_expira_en);
-      const c = plantillaCorreo({
+      const c = plantillaCorreo({ cli: ['propuesta_caduca', { nombre: x.nombre, asesor: asesor && asesor.nombre, fecha }],
         titulo: 'Tu propuesta caduca pronto',
         parrafos: [x.nombre ? `Hola, ${ESC_HTML(x.nombre)}:` : 'Hola:', `La propuesta que te preparó ${quien} sigue esperando tu respuesta. Es válida hasta el ${fecha}, incluido.`,
           'Si te encaja, acéptala desde tu área. Si no, dinos por qué y te preparará otra que sí.'],
         boton: enlace ? { texto: 'Ir a mi área', url: enlace } : null,
       });
-      try { await notificarCliente(conn, x.cliente_id, 'recordatorios', () => enviarCorreo(x.correo, 'Tu propuesta de Acros caduca pronto', c.html, c.texto, { desde: 'asesor' }),
+      try { await notificarCliente(conn, x.cliente_id, 'recordatorios', () => enviarCorreo(x.correo, c.asunto || 'Tu propuesta de Acros caduca pronto', c.html, c.texto, { desde: 'asesor' }),
         'Acros: tu propuesta caduca el ' + fecha + '. Puedes aceptarla o decirnos por qué no te encaja desde tu área.' + (enlace ? ' ' + enlace : '')); }
       catch (err) { console.error('Aviso de propuesta por caducar no enviado:', err.message); }
     }
@@ -7819,6 +8003,127 @@ app.post('/api/admin/avisos/prueba', requiereSesionAsesor, async (req, res) => {
   const [q] = await pool.execute('SELECT ntfy_topic FROM personas WHERE asesor_id = ? AND ntfy_topic IS NOT NULL LIMIT 1', [req.asesor.id]);
   if (q.length && q[0].ntfy_topic !== NTFY_TOPIC) await avisarEn(q[0].ntfy_topic, '🔔 Aviso de prueba en tu canal', 'Si ves esto, te llegan los avisos de tus clientes.', { etiqueta: 'tada' });
   res.json({ ok: true, canal_admin: !!NTFY_TOPIC_ADMIN, canal_propio: !!q.length });
+});
+
+// ================================================================
+// 06/12 (Bernardo): TODO el texto de la web, editable desde el panel («Web pública» → «Editar la web»), como en cualquier
+// web: se abre la página, se pincha en el texto, se cambia y «Publicar». Sin tocar código ni desplegar.
+// Se guarda como un bloque más del contenido de la web (tabla web_contenido, clave «textos», con su historial y
+// «Restaurar»):  { textos: { 'blog.portada.titulo': 'Fiscalidad…', … }, secciones: { 'blog.articulos': { orden: […], ocultas: […] } } }
+// Solo se guarda lo cambiado: lo que no está aquí sale con el texto que trae la página.
+// Las páginas que monta este servidor (el blog) salen ya con lo publicado (Google y las IA lo leen); las de Cloudflare
+// Pages (inicio…) lo ponen al cargar con acros_web.js, que guarda una copia para que no se vea saltar.
+// Los textos admiten negrita, cursiva, saltos de línea, enlaces y el color de acento de los titulares (span.acentuado);
+// nada más (se limpia aquí y otra vez en la página).
+// ================================================================
+const TW_MAX_CLAVES = 4000, TW_MAX_TEXTO = 6000, TW_RE_CLAVE = /^[a-z0-9][a-z0-9_.-]{0,99}$/, TW_RE_BLOQUE = /^[a-z0-9_-]{1,40}$/;
+const twEsc = s => String(s == null ? '' : s).replace(/[<>]/g, c => (c === '<' ? '&lt;' : '&gt;'));
+function limpiarHtmlTexto(v) {
+  const s = String(v == null ? '' : v).slice(0, TW_MAX_TEXTO).replace(/<!--[\s\S]*?-->/g, '').replace(/<(script|style|iframe|object|embed|svg|math|template)\b[\s\S]*?<\/\1\s*>/gi, '');
+  const re = /<\/?([a-zA-Z][a-zA-Z0-9]*)\b([^<>]*)>/g; let out = '', i = 0, m;
+  while ((m = re.exec(s))) {
+    out += twEsc(s.slice(i, m.index)); i = re.lastIndex;
+    const tag = m[1].toLowerCase(), cierre = m[0][1] === '/';
+    if (['strong', 'b', 'em', 'i'].includes(tag)) out += cierre ? '</' + tag + '>' : '<' + tag + '>';
+    else if (tag === 'br') out += '<br>';
+    else if (tag === 'span') out += cierre ? '</span>' : /\bclass\s*=\s*["']?acentuado["'\s>]/i.test(m[2] + '>') ? '<span class="acentuado">' : '<span>';   // el color de acento de los titulares
+    else if (tag === 'a') {
+      if (cierre) { out += '</a>'; continue; }
+      const h = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(m[2]); const url = ((h && (h[1] || h[2] || h[3])) || '').trim();
+      out += /^(https?:\/\/[^\s"<>]+|\/(?![\/\\])[^\s"<>]*|#[^\s"<>]*|mailto:[^\s"<>]+|tel:[+0-9 ()-]+)$/i.test(url) ? '<a href="' + url.replace(/"/g, '&quot;') + '">' : '<a>';
+    }
+    // cualquier otra etiqueta se quita (su texto se queda)
+  }
+  return out + twEsc(s.slice(i));
+}
+function validarTextosWeb(d) {
+  if (!d || typeof d !== 'object' || Array.isArray(d)) throw errorWeb('Los textos no tienen el formato esperado');
+  const t = d.textos && typeof d.textos === 'object' && !Array.isArray(d.textos) ? d.textos : {}, textos = {};
+  const claves = Object.keys(t); if (claves.length > TW_MAX_CLAVES) throw errorWeb('Demasiados textos cambiados');
+  for (const k of claves) { if (!TW_RE_CLAVE.test(k)) throw errorWeb('Un texto tiene un nombre que no vale'); if (typeof t[k] !== 'string') throw errorWeb('Un texto no es texto'); textos[k] = limpiarHtmlTexto(t[k]); }
+  const s = d.secciones && typeof d.secciones === 'object' && !Array.isArray(d.secciones) ? d.secciones : {}, secciones = {};
+  const ids = a => [...new Set((Array.isArray(a) ? a : []).map(String).filter(x => TW_RE_BLOQUE.test(x)))].slice(0, 60);
+  for (const g of Object.keys(s).slice(0, 200)) { if (!TW_RE_CLAVE.test(g)) throw errorWeb('Un grupo de bloques tiene un nombre que no vale'); secciones[g] = { orden: ids((s[g] || {}).orden), ocultas: ids((s[g] || {}).ocultas) }; }
+  return { textos, secciones };
+}
+// Lo publicado, en memoria (se refresca cada 15 s y al publicar o restaurar)
+const TW_VACIO = Object.freeze({ textos: {}, secciones: {} });
+let twCache = TW_VACIO, twCuando = 0;
+async function textosWeb() {
+  if (Date.now() - twCuando < 15000) return twCache;
+  try { const [f] = await pool.query("SELECT datos FROM web_contenido WHERE clave = 'textos'"); twCache = f.length ? validarTextosWeb(JSON.parse(f[0].datos)) : TW_VACIO; }
+  catch (e) { if (!/web_contenido/.test(e.message || '')) console.error('Textos de la web:', e.message); }
+  twCuando = Date.now(); return twCache;
+}
+function invalidarTextosWeb() { twCuando = 0; }
+// Para montar páginas. «D»: lo publicado; en el editor (?editar=1), nada: la página sale con lo de siempre y el editor le pone
+// el borrador del panel (así sabe cuál es «lo de siempre» de cada texto).
+function twDe(q) { return q && (q.editar === '1' || q.editar === true) ? TW_VACIO : twCache; }
+function twTexto(D, clave, defectoHtml) { return Object.prototype.hasOwnProperty.call(D.textos, clave) ? D.textos[clave] : defectoHtml; }
+function twEl(D, etiqueta, atributos, clave, defectoHtml) { return '<' + etiqueta + ' data-texto="' + clave + '"' + (atributos ? ' ' + atributos : '') + '>' + twTexto(D, clave, defectoHtml) + '</' + etiqueta + '>'; }
+const twPlano = h => String(h == null ? '' : h).replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+// Bloques que se pueden subir, bajar u ocultar: [[id, nombre para el editor, html]]. Ocultos: fuera de la página (en el editor, atenuados)
+function twBloques(D, grupo, bloques, editar) {
+  const cfg = D.secciones[grupo] || { orden: [], ocultas: [] }, n = bloques.length;
+  const pos = id => { const i = cfg.orden.indexOf(id); return i < 0 ? n + bloques.findIndex(b => b[0] === id) : i; };
+  return '<div data-secciones="' + grupo + '">' + bloques.filter(b => b[2]).sort((a, b) => pos(a[0]) - pos(b[0])).map(([id, nombre, html]) => {
+    const oculto = cfg.ocultas.includes(id); if (oculto && !editar) return '';
+    return '<div data-seccion="' + id + '" data-seccion-nombre="' + String(nombre).replace(/"/g, '&quot;') + '"' + (oculto ? ' data-oculta="1"' : '') + '>' + html + '</div>';
+  }).join('') + '</div>';
+}
+// «Editar la web»: las páginas del blog se dejan meter en el panel (y no se guardan en la caché) cuando llevan ?editar=1
+const TW_PANELES = () => [process.env.PANEL_URL || 'https://panel.acrosfi.es'].concat(process.env.MODO_DEMO === '1' ? ['http://127.0.0.1:8091', 'http://localhost:8091'] : []);
+app.use((req, res, next) => {
+  if (req.method !== 'GET' || !/^\/(blog|articulos|guias|preguntas|servicios|lector)(\/|$)/.test(req.path)) return next();
+  if (req.query && req.query.editar === '1') {
+    res.locals.editarWeb = true; res.removeHeader('X-Frame-Options');
+    res.set({ 'Content-Security-Policy': "frame-ancestors 'self' " + TW_PANELES().join(' '), 'Cache-Control': 'no-store' });
+  }
+  textosWeb().then(() => next(), () => next());
+});
+// Las páginas que se pueden editar y dónde está cada una (la web pública y, en pruebas, el blog en este servidor)
+const PAGINAS_EDITABLES = (() => {
+  const W = 'La web', T = 'Temporadas', X = 'Explicación de cada servicio', B = 'El blog';
+  const servicios = [['pg2025', 'Pérdidas y ganancias del año'], ['pganterior', 'Pérdidas y ganancias de años anteriores'], ['origen', 'Informe de origen de fondos'],
+    ['certificado', 'Certificado de valoración'], ['nft', 'Operaciones con NFT'], ['renta', 'Modelo 100 (renta)'], ['m720', 'Modelo 720'], ['m721', 'Modelo 721'],
+    ['m714', 'Modelo 714 (patrimonio)'], ['requerimiento', 'Requerimiento de Hacienda'], ['acompanamiento', 'Acompañamiento'], ['optimizacion', 'Optimización'],
+    ['residencia', 'Cambio de residencia'], ['carteras', 'Revisión de carteras']];
+  return [
+    { id: 'inicio', nombre: 'Inicio', ruta: '/inicio', donde: 'web', grupo: W },
+    { id: 'empieza-aqui', nombre: 'Empieza aquí', ruta: '/empieza-aqui', donde: 'web', grupo: W },
+    { id: 'servicios', nombre: 'Servicios y precios', ruta: '/servicios', donde: 'blog', grupo: W },   // 08/12: la monta el servidor
+    { id: 'lector', nombre: 'Lector de Informes', ruta: '/lector', donde: 'blog', grupo: W },   // 08/12: la monta el servidor
+    { id: 'equipo', nombre: 'Equipo', ruta: '/equipo', donde: 'web', grupo: W },
+    { id: 'simulador', nombre: 'SimulAcros', ruta: '/simulador', donde: 'web', grupo: W },
+    { id: 'legal', nombre: 'Textos legales', ruta: '/legal', donde: 'web', grupo: W },
+    { id: '404', nombre: 'Página que no existe', ruta: '/esta-pagina-no-existe', donde: 'web', grupo: W },
+    ...servicios.map(([k, n]) => ({ id: 'explicacion-' + k, prefijo: 'explicacion', zona: 'Explicación de los servicios', nombre: n, ruta: '/explicacion?servicio=' + k, donde: 'web', grupo: X })),
+    { id: 'temporada-renta', prefijo: 'temporada', zona: 'Franjas de temporada', nombre: 'Inicio con la franja de la renta', ruta: '/inicio?temporada=renta', donde: 'web', grupo: T },
+    { id: 'temporada-halving', prefijo: 'temporada', zona: 'Franjas de temporada', nombre: 'Inicio con la franja del halving', ruta: '/inicio?temporada=halving', donde: 'web', grupo: T },
+    { id: 'temporada-pizza', prefijo: 'temporada', zona: 'Franjas de temporada', nombre: 'Inicio con la franja de la pizza', ruta: '/inicio?temporada=pizza', donde: 'web', grupo: T },
+    { id: 'blog', nombre: 'Portada', ruta: '/blog', donde: 'blog', grupo: B },
+    { id: 'articulos', nombre: 'Artículos', ruta: '/articulos', donde: 'blog', grupo: B },
+    { id: 'articulo', nombre: 'Un artículo', ruta: null, donde: 'blog', grupo: B },
+    { id: 'guias', nombre: 'Guías', ruta: '/guias', donde: 'blog', grupo: B },
+    { id: 'guia', nombre: 'Una guía', ruta: null, donde: 'blog', grupo: B },
+    { id: 'preguntas', nombre: 'Preguntas', ruta: '/preguntas', donde: 'blog', grupo: B },
+    { id: 'pregunta', nombre: 'Una pregunta', ruta: null, donde: 'blog', grupo: B },
+    { id: 'blog-no', nombre: 'Artículo que no existe', ruta: '/articulos/esta-pagina-no-existe', donde: 'blog', grupo: B },
+    { id: 'pregunta-no', nombre: 'Pregunta que no existe', ruta: '/preguntas/esta-pregunta-no-existe', donde: 'blog', grupo: B },
+    { id: 'area', prefijo: 'area', zona: 'Área del cliente', nombre: 'Antes de pagar (cliente de ejemplo)', ruta: '/area?ejemplo=1&token=ejemplo', donde: 'web', grupo: 'El Área del cliente' },   // 09/12
+    { id: 'area-marcha', prefijo: 'area', zona: 'Área del cliente', nombre: 'Con el encargo en marcha (cliente de ejemplo)', ruta: '/area?ejemplo=2&token=ejemplo', donde: 'web', grupo: 'El Área del cliente' },
+  ];
+})();
+app.get('/api/admin/web/editar/paginas', requiereSesionAsesor, requiereRol('marketing'), async (req, res) => {
+  const web = (process.env.SITE_URL || 'https://acrosfi.es').replace(/\/+$/, ''), blog = (process.env.BLOG_URL || web).replace(/\/+$/, '');
+  // Un artículo, una guía y una pregunta: lo último publicado (sus textos fijos son los mismos en todos)
+  const ultimo = {};
+  try {
+    for (const tipo of ['articulo', 'guia']) { const [f] = await pool.execute('SELECT slug FROM articulos WHERE tipo = ? AND publicado IS NOT NULL ORDER BY publicado_en DESC LIMIT 1', [tipo]); if (f.length) ultimo[tipo] = (tipo === 'guia' ? '/guias/' : '/articulos/') + f[0].slug; }
+    const [q] = await pool.execute("SELECT slug FROM preguntas WHERE estado = 'publicada' ORDER BY publicado_en DESC LIMIT 1"); if (q.length) ultimo.pregunta = '/preguntas/' + q[0].slug;
+  } catch (e) { /* sin blog todavía */ }
+  res.json({ paginas: PAGINAS_EDITABLES.map(p => Object.assign({}, p, { ruta: p.ruta || ultimo[p.id] || null })).filter(p => p.ruta)
+    .map(p => Object.assign(p, { url: (p.donde === 'blog' ? blog : web) + p.ruta })) });
 });
 
 // ================================================================
@@ -8478,14 +8783,14 @@ async function enviarRecordatorioCliente(conn, req, o) {
   if (cl.length && cl[0].correo) {
     if (!brevoActivo()) correo = 'sin_servicio';
     else {
-      const c = plantillaCorreo({
+      const c = plantillaCorreo({ cli: o.cli && [o.cli[0], Object.assign({ nombre: cl[0].nombre }, o.cli[1])],
         titulo: o.titulo,
         parrafos: [cl[0].nombre ? `Hola, ${ESC_HTML(cl[0].nombre)}:` : 'Hola:', ...o.parrafos],
         boton: enlace ? { texto: 'Entrar en mi área', url: enlace } : null,
         nota: 'Por tu privacidad, no envíes documentos por correo: súbelos siempre desde tu área.',
       });
       try {
-        const salio = await notificarCliente(conn, o.clienteId, 'recordatorios', () => enviarCorreo(cl[0].correo, o.asunto, c.html, c.texto, { desde: 'asesor' }), o.textoWA + (enlace ? ' ' + enlace : ''));
+        const salio = await notificarCliente(conn, o.clienteId, 'recordatorios', () => enviarCorreo(cl[0].correo, c.asunto || o.asunto, c.html, c.texto, { desde: 'asesor' }), o.textoWA + (enlace ? ' ' + enlace : ''));
         correo = salio ? 'enviado' : 'desactivado_por_cliente';
       } catch (err) { console.error('Recordatorio al cliente no enviado:', err.message); correo = 'fallo'; }
     }
@@ -8506,7 +8811,7 @@ app.post('/api/admin/documentos/:id(\\d+)/recordar', requiereSesionAsesor, async
     const asesor = await personaDeCliente(d.cliente_id, conn).catch(() => null);
     const quien = asesor ? ESC_HTML(asesor.nombre) : 'tu asesor';
     const r = await enviarRecordatorioCliente(conn, req, {
-      clienteId: d.cliente_id, tipo: 'documento', objetoId: d.id,
+      clienteId: d.cliente_id, tipo: 'documento', objetoId: d.id, cli: [d.estado === 'rechazado' ? 'recordar_documento_rechazado' : 'recordar_documento', { asesor: asesor && asesor.nombre, documento: ccB(d.nombre) }],
       asunto: (asesor ? asesor.nombre + ', tu asesor de Acros' : 'Tu asesor de Acros') + ', te recuerda un documento',
       titulo: d.estado === 'rechazado' ? 'Hay que volver a subir un documento' : 'Te falta un documento',
       parrafos: d.estado === 'rechazado'
@@ -8526,7 +8831,7 @@ app.post('/api/admin/servicios/:id(\\d+)/recordar', requiereSesionAsesor, async 
     const asesor = await personaDeCliente(v.cliente_id, conn).catch(() => null);
     const quien = asesor ? ESC_HTML(asesor.nombre) : 'Tu asesor';
     const r = await enviarRecordatorioCliente(conn, req, {
-      clienteId: v.cliente_id, tipo: 'servicio', objetoId: v.id,
+      clienteId: v.cliente_id, tipo: 'servicio', objetoId: v.id, cli: ['recordar_confirmacion', { asesor: asesor && asesor.nombre, servicio: ccB(v.nombre_es) }],
       asunto: (asesor ? asesor.nombre + ', tu asesor de Acros' : 'Tu asesor de Acros') + ', espera tu confirmación',
       titulo: 'Falta tu confirmación',
       parrafos: [`${quien} ha dado por terminado este servicio: <strong>${ESC_HTML(v.nombre_es)}</strong>.`, 'Entra en tu área y dinos si está todo bien o si te falta algo.'],
@@ -8578,23 +8883,25 @@ app.post('/api/admin/propuestas/:id(\\d+)/corregir-importe', requiereSesionAseso
       total = Number((req.body || {}).importe_centimos);
       if (!Number.isInteger(total) || total <= 0) { await conn.rollback(); return res.status(400).json({ error: 'El importe no es válido' }); }
     }
+    total = totalCorregidoConIva(p, despues, total, conDesglose);   // 08/12: con IVA, lo que paga el cliente
     if (total === p.importe_centimos && JSON.stringify(despues) === JSON.stringify(antes)) { await conn.rollback(); return res.status(400).json({ error: 'El importe no cambia' }); }
     await conn.execute('INSERT INTO propuestas_correcciones (propuesta_id, importe_antes, importe_despues, servicios_antes, servicios_despues, motivo, asesor_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
       [p.id, p.importe_centimos, total, p.servicios, JSON.stringify(despues), motivo, req.asesor.id]);
     await conn.execute('UPDATE propuestas SET importe_centimos = ?, servicios = ?, importe_corregido_en = NOW(), importe_aceptado_en = NULL WHERE id = ?', [total, JSON.stringify(despues), p.id]);
+    await recalcularIvaTrasCorregir(conn, p.id);   // 08/12
     await conn.commit();
     // correo al cliente
     const [cl] = await pool.execute('SELECT correo, nombre FROM clientes WHERE id = ?', [p.cliente_id]);
     if (brevoActivo() && cl.length && cl[0].correo) {
       const asesor = await personaDeCliente(p.cliente_id).catch(() => null), quien = asesor ? ESC_HTML(asesor.nombre) + ', tu asesor de Acros,' : 'Tu asesor de Acros';
       const eur = c => (c / 100).toFixed(2).replace('.', ',') + ' €', enlace = enlaceArea('area', p.token);
-      const correo = plantillaCorreo({
+      const correo = plantillaCorreo({ cli: ['importe_corregido', { nombre: cl[0].nombre, asesor: asesor && asesor.nombre, antes: ccB(eur(p.importe_centimos)), ahora: ccB(eur(total)) }],
         titulo: 'Ha cambiado el importe de tu encargo',
         parrafos: [cl[0].nombre ? `Hola, ${ESC_HTML(cl[0].nombre)}:` : 'Hola:', `${quien} ha corregido el importe de tu encargo: antes <strong>${eur(p.importe_centimos)}</strong>, ahora <strong>${eur(total)}</strong>.`,
           '<em>' + ESC_HTML(motivo) + '</em>', 'Antes de pagar, entra en tu área y acepta el nuevo importe. Si algo no te cuadra, escríbele desde allí.'],
         boton: enlace ? { texto: 'Ver el nuevo importe', url: enlace } : null,
       });
-      enviarCorreo(cl[0].correo, 'Ha cambiado el importe de tu encargo de Acros', correo.html, correo.texto, { desde: 'asesor' }).catch(e => console.error('Correo de importe corregido no enviado:', e.message));
+      enviarCorreo(cl[0].correo, correo.asunto || 'Ha cambiado el importe de tu encargo de Acros', correo.html, correo.texto, { desde: 'asesor' }).catch(e => console.error('Correo de importe corregido no enviado:', e.message));
     }
     res.json({ ok: true, importe_centimos: total });
   } catch (e) { await conn.rollback().catch(() => {}); console.error('Corregir importe:', e.message); res.status(500).json({ error: 'No se pudo corregir el importe' }); }
@@ -8626,7 +8933,7 @@ app.post('/api/admin/propuestas/:id(\\d+)/recordar-pago', requiereSesionAsesor, 
     const quien = asesor ? ESC_HTML(asesor.nombre) : 'Tu asesor';
     const nombres = serviciosDePropuesta(p).map(id => { const t = TIPOS_SERVICIO[tipoDeServicio(id)]; return t && t.generico ? t.generico.es : id; });
     const r = await enviarRecordatorioCliente(conn, req, {
-      clienteId: p.cliente_id, tipo: 'pago', objetoId: p.id,
+      clienteId: p.cliente_id, tipo: 'pago', objetoId: p.id, cli: [p.cobro === 'despues' ? 'recordar_pago_plazo' : 'recordar_pago', { asesor: asesor && asesor.nombre, plazo: plazoPagoDe(p) ? ', con plazo hasta el ' + fechaLargaES(plazoPagoDe(p)) : '' }],
       asunto: (asesor ? asesor.nombre + ', tu asesor de Acros' : 'Tu asesor de Acros') + ', te recuerda el pago de tu encargo',
       titulo: 'Falta el pago de tu encargo',
       parrafos: [p.cobro === 'despues' ? `${quien} te recuerda que tienes pendiente el pago de tu encargo` + (plazoPagoDe(p) ? `, con plazo hasta el ${fechaLargaES(plazoPagoDe(p))}` : '') + ':' : `${quien} te recuerda que, para empezar a trabajar en tu encargo, falta el pago:` /* 26/11 (menor): con cobro «después» ya se está trabajando */, nombres.length ? '<strong>' + nombres.map(ESC_HTML).join(', ') + '</strong>' : '', 'Puedes hacerlo desde tu área de cliente, con el método que prefieras.'].filter(Boolean),
@@ -8662,6 +8969,7 @@ app.get('/api/propuestas/:token/area', async (req, res) => {
     // La documentación solo se ve cuando el alta de ESE encargo está aprobada (como siempre)
     const [docs] = aprobadas.size ? await conn.query('SELECT id, propuesta_id, servicio, nombre, urgente, estado, razon_rechazo, subido_en, creado_en, revisado_en FROM documentos_fiscales WHERE propuesta_id IN (?) ORDER BY creado_en, id', [[...aprobadas]]) : [[]];
     const [ents] = await conn.execute('SELECT id, propuesta_id, servicio, version, nombre_archivo, bytes, subido_en, estado, comentario, respondido_en, conformidad_pedida_en, resumen FROM entregas WHERE cliente_id = ? ORDER BY id', [p.cliente_id]);   // 26/11: con el resumen
+    await entregasConFrases(ents);   // 08/12: las dos frases del Lector de Informes
     const [msgs] = await conn.query(
       `SELECT m.id, m.propuesta_id, m.servicio, m.autor, m.texto, m.creado_en, m.leido_en, a.nombre AS asesor, m.archivo_nombre, m.archivo_tipo, m.archivo_bytes
        FROM mensajes m LEFT JOIN asesores a ON a.id = m.asesor_id
@@ -8774,7 +9082,7 @@ async function correoUrgenciaCliente(conn, v) {
   const queFalta = v.docs_pendientes > 0
     ? (v.docs_pendientes === 1 ? 'Nos falta un documento tuyo' : `Nos faltan ${v.docs_pendientes} documentos tuyos`) + ' para poder terminarlo a tiempo.'
     : 'Tienes un informe esperando tu revisión.';
-  const c = plantillaCorreo({
+  const c = plantillaCorreo({ cli: ['plazo', { nombre: cl[0].nombre, servicio: ccB(v.nombre_es), vence: 'el ' + fechaISOaES(v.plazo) + (v.dias_restantes === 0 ? ' (hoy)' : v.dias_restantes === 1 ? ' (mañana)' : ' (en ' + v.dias_restantes + ' días)') }],
     titulo: 'Se acerca un plazo',
     parrafos: [cl[0].nombre ? `Hola, ${ESC_HTML(cl[0].nombre)}:` : 'Hola:',
       `El plazo de <strong>${ESC_HTML(v.nombre_es)}</strong> vence el ${fechaISOaES(v.plazo)}${v.dias_restantes === 0 ? ' (hoy)' : v.dias_restantes === 1 ? ' (mañana)' : ' (en ' + v.dias_restantes + ' días)'}.`,
@@ -8783,7 +9091,7 @@ async function correoUrgenciaCliente(conn, v) {
     nota: 'Por tu privacidad, no envíes documentos por correo: súbelos siempre desde tu área.',
   });
   try {
-    const salio = await notificarCliente(conn, v.cliente_id, 'recordatorios', () => enviarCorreo(cl[0].correo, 'Se acerca un plazo', c.html, c.texto, { desde: 'asesor' }),
+    const salio = await notificarCliente(conn, v.cliente_id, 'recordatorios', () => enviarCorreo(cl[0].correo, c.asunto || 'Se acerca un plazo', c.html, c.texto, { desde: 'asesor' }),
       `Acros: el plazo de ${v.nombre_es} vence el ${fechaISOaES(v.plazo)}. ${queFalta}` + (enlace ? ' ' + enlace : ''));
     if (salio) await conn.execute('INSERT INTO recordatorios_cliente (tipo, objeto_id, cliente_id, asesor_id) VALUES (?, ?, ?, NULL)', ['urgencia', v.id, v.cliente_id]).catch(() => {});
     return salio;
@@ -8974,7 +9282,7 @@ async function candidatosDuplicado(conn, clienteIds) {
 //   servicios y años en curso, o en otra propuesta pendiente (que el asesor
 //   puede retirar en el mismo paso).
 // ================================================================
-const VERSION_ACROS = '2026-12-04.2';
+const VERSION_ACROS = '2026-12-09.1';
 app.get('/api/version', (req, res) => res.json({ servidor: VERSION_ACROS }));
 
 // --- Alta heredada ---
@@ -9275,7 +9583,7 @@ app.post('/api/admin/clientes/:id(\\d+)/recordar', requiereSesionAsesor, async (
     if (cl.length && cl[0].correo) {
       if (!brevoActivo()) correo = 'sin_servicio';
       else {
-        const c = plantillaCorreo({
+        const c = plantillaCorreo({ cli: ['recordar_pendientes', { nombre: cl[0].nombre, asesor: asesor && asesor.nombre, pendiente: elegidos.length === 1 ? 'algo pendiente' : elegidos.length + ' cosas pendientes' }],
           titulo: elegidos.length === 1 ? 'Tienes algo pendiente en tu área' : 'Tienes ' + elegidos.length + ' cosas pendientes en tu área',
           parrafos: [cl[0].nombre ? `Hola, ${ESC_HTML(cl[0].nombre)}:` : 'Hola:', `${quien} te recuerda lo que tienes pendiente para avanzar con tu encargo:`, '<ul>' + elegidos.map(x => '<li>' + linea(x) + '</li>').join('') + '</ul>',
             elegidos.every(x => x.tipo === 'informe') ? 'Lo tienes en «Tus informes», dentro de tu área.' : elegidos.some(x => x.tipo === 'informe') ? 'Lo tienes en tu área: el visto bueno, en «Tus informes»; lo demás, en «Tareas pendientes».' : 'Lo tienes todo en «Tareas pendientes», dentro de tu área.'],   // 26/11 (M2)
@@ -9283,7 +9591,7 @@ app.post('/api/admin/clientes/:id(\\d+)/recordar', requiereSesionAsesor, async (
           nota: 'Por tu privacidad, no envíes documentos por correo: súbelos siempre desde tu área.',
         });
         try {
-          const salio = await notificarCliente(conn, clienteId, 'recordatorios', () => enviarCorreo(cl[0].correo, (asesor ? asesor.nombre + ', tu asesor de Acros' : 'Tu asesor de Acros') + ', te recuerda lo que tienes pendiente', c.html, c.texto, { desde: 'asesor' }), 'Acros: ' + (asesor ? asesor.nombre : 'tu asesor') + ' te recuerda lo que tienes pendiente en tu área.' + (enlace ? ' ' + enlace : ''));
+          const salio = await notificarCliente(conn, clienteId, 'recordatorios', () => enviarCorreo(cl[0].correo, c.asunto || ((asesor ? asesor.nombre + ', tu asesor de Acros' : 'Tu asesor de Acros') + ', te recuerda lo que tienes pendiente'), c.html, c.texto, { desde: 'asesor' }), 'Acros: ' + (asesor ? asesor.nombre : 'tu asesor') + ' te recuerda lo que tienes pendiente en tu área.' + (enlace ? ' ' + enlace : ''));
           correo = salio ? 'enviado' : 'desactivado_por_cliente';
         } catch (err) { console.error('Recordatorio conjunto no enviado:', err.message); correo = 'fallo'; }
       }
@@ -9523,7 +9831,7 @@ app.get('/api/admin/cliente-por-codigo/:codigo', requiereSesionAsesor, async (re
 // ================================================================
 const PAGINAS_ERROR = {"es": {"404": "<!DOCTYPE html><html lang=\"es\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex\"><title>No encontramos esa página | Acros</title>\n<script>try{var t=localStorage.getItem(\"acros_tema\");if(t===\"oscuro\"||t===\"claro\")document.documentElement.setAttribute(\"data-tema\",t);else if(/acrosfi\\.es$/.test(location.hostname))document.documentElement.setAttribute(\"data-tema\",\"claro\")}catch(e){}</script>\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%2212 -75.75 996 996%22%3E%3Cg transform=%22translate%280 827%29 scale%28.1 -.1%29%22 fill=%22%23D2601F%22%3E%3Cpath d=%22M4945 8083 c-136 -13 -249 -51 -358 -122 -136 -89 -225 -199 -414 -506 -44 -71 -135 -218 -202 -325 -132 -209 -165 -262 -346 -555 -202 -325 -235 -378 -505 -815 -145 -234 -302 -488 -350 -565 -48 -77 -124 -201 -170 -275 -46 -74 -111 -180 -145 -235 -118 -191 -380 -612 -605 -970 -124 -198 -285 -454 -357 -570 -188 -302 -299 -482 -369 -593 -58 -94 -180 -289 -309 -497 -583 -940 -595 -961 -620 -1068 -21 -87 -20 -362 0 -442 52 -197 205 -328 413 -356 51 -6 1605 -9 4552 -7 l4475 3 65 23 c134 48 217 123 279 252 l36 75 4 183 c4 199 -5 270 -44 358 -20 46 -119 211 -395 664 -42 69 -135 222 -207 340 -72 118 -166 272 -209 342 -44 70 -116 187 -160 260 -170 278 -543 883 -804 1303 -48 77 -154 248 -235 380 -179 290 -420 677 -620 995 -129 205 -447 719 -525 850 -15 25 -62 101 -105 170 -43 69 -175 285 -293 480 -118 195 -277 456 -352 580 -199 329 -205 337 -299 430 -129 128 -267 192 -450 210 -92 9 -293 11 -376 3z m227 -629 c115 -58 118 -62 570 -804 69 -113 161 -261 203 -330 140 -226 230 -372 383 -620 l151 -245 -147 -5 c-114 -4 -154 -9 -179 -22 -19 -11 -69 -70 -125 -145 -157 -215 -193 -262 -200 -263 -4 0 -37 39 -75 87 -292 371 -270 355 -498 351 -191 -4 -187 -2 -299 -141 -41 -51 -123 -154 -184 -229 l-110 -138 -78 103 c-43 56 -118 155 -166 219 -92 122 -130 157 -187 177 -44 14 -303 14 -356 0 -44 -12 -122 -87 -245 -233 -37 -45 -86 -101 -109 -126 l-42 -45 49 80 c27 44 71 116 97 160 27 44 60 98 75 120 15 22 65 103 112 180 47 77 133 217 193 310 59 94 186 296 283 450 96 154 185 296 197 315 12 19 54 85 92 145 348 552 371 583 483 644 30 17 56 31 58 31 1 0 26 -12 54 -26z m-972 -3012 c196 -249 243 -299 289 -312 20 -5 96 -10 170 -10 115 0 141 3 177 21 32 15 90 75 239 249 l197 230 168 -204 c202 -244 190 -236 383 -236 72 0 149 5 169 10 43 12 84 57 266 286 l119 152 34 -43 c80 -101 230 -274 259 -299 31 -26 32 -26 202 -26 188 0 213 7 259 71 11 16 24 29 28 29 3 0 15 -15 26 -32 10 -18 124 -204 254 -413 129 -209 269 -436 311 -505 43 -69 195 -316 340 -550 144 -234 287 -465 318 -515 180 -296 549 -902 840 -1383 83 -138 102 -176 91 -183 -20 -12 -8460 -12 -8479 1 -13 8 -12 15 9 52 44 79 476 784 706 1153 34 55 137 219 227 365 234 376 395 633 729 1165 80 127 234 373 344 549 189 304 199 317 214 298 83 -104 147 -172 170 -182 19 -7 87 -10 206 -8 l177 3 46 50 c25 28 112 132 195 233 83 100 153 182 156 181 3 0 76 -89 161 -197z%22/%3E%3C/g%3E%3C/svg%3E\"><style>\n:root { --fondo:#FBF8F2; --panel:#FFFFFF; --linea:#E6DCCD; --tinta:#335C47; --titular:#23402F; --suave:#6B655C; --acento:#A84C18; --boton:#B9541B; --boton-t:#FFFFFF; --sombra:0 10px 30px rgba(66,52,36,.10); }\n/* 28/11 (Vikn): el oscuro es el del resto de Acros (grafito) y sigue al interruptor de la web; solo donde no se sabe (páginas del servidor), al sistema */\nhtml[data-tema=\"oscuro\"] { --fondo:#2B2E2F; --panel:#35393A; --linea:#4A4F50; --tinta:#E9E4DA; --titular:#E9E4DA; --suave:#C2BBAF; --acento:#D9A066; --boton:#D9A066; --boton-t:#1C2A22; --sombra:none; }\n@media (prefers-color-scheme: dark) { html:not([data-tema]) { --fondo:#2B2E2F; --panel:#35393A; --linea:#4A4F50; --tinta:#E9E4DA; --titular:#E9E4DA; --suave:#C2BBAF; --acento:#D9A066; --boton:#D9A066; --boton-t:#1C2A22; --sombra:none; } }\n* { box-sizing:border-box; } html,body { height:100%; margin:0; }\nbody { background:var(--fondo); color:var(--tinta); font-family:'IBM Plex Sans', Helvetica, Arial, sans-serif; line-height:1.55; display:flex; align-items:center; justify-content:center; padding:24px; }\n.caja { width:100%; max-width:560px; background:var(--panel); border:1px solid var(--linea); border-top:4px solid #D2601F; border-radius:18px; box-shadow:var(--sombra); padding:36px 34px 28px; text-align:center; }\n.logo { width:58px; height:58px; display:block; margin:0 auto 6px; }\n.marca { font-family:'IBM Plex Serif', Georgia, serif; letter-spacing:.3em; font-size:18px; color:var(--titular); margin:0 0 18px; }\n.codigo { font-family:'IBM Plex Serif', Georgia, serif; font-size:72px; line-height:1; color:var(--acento); margin:6px 0 4px; font-weight:600; }\nh1 { font-family:'IBM Plex Serif', Georgia, serif; font-size:26px; line-height:1.25; color:var(--titular); margin:6px 0 10px; font-weight:600; }\np { margin:0 auto 22px; max-width:440px; color:var(--suave); font-size:15.5px; }\n.botones { display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-bottom:6px; }\n.boton { display:inline-block; padding:13px 24px; border-radius:11px; font:inherit; font-weight:600; font-size:15.5px; text-decoration:none; cursor:pointer; border:1px solid transparent; }\n.boton.prim { background:var(--boton); color:var(--boton-t); } .boton.sec { background:transparent; color:var(--tinta); border-color:var(--linea); }\n.pie { border-top:1px solid var(--linea); margin-top:24px; padding-top:14px; font-size:12.5px; color:var(--suave); }\n.pie a { color:var(--suave); }\n@media (max-width:480px) { .caja { padding:28px 20px 22px; } .codigo { font-size:58px; } h1 { font-size:22px; } .boton { width:100%; text-align:center; } }\n</style></head>\n<body><main class=\"caja\"><img class=\"logo\" src=\"data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%2212 -80 996 996%22%3E%3Cg transform=%22translate%280 827%29 scale%28.1 -.1%29%22 fill=%22%23D2601F%22%3E%3Cpath d=%22M4945 8083 c-136 -13 -249 -51 -358 -122 -136 -89 -225 -199 -414 -506 -44 -71 -135 -218 -202 -325 -132 -209 -165 -262 -346 -555 -202 -325 -235 -378 -505 -815 -145 -234 -302 -488 -350 -565 -48 -77 -124 -201 -170 -275 -46 -74 -111 -180 -145 -235 -118 -191 -380 -612 -605 -970 -124 -198 -285 -454 -357 -570 -188 -302 -299 -482 -369 -593 -58 -94 -180 -289 -309 -497 -583 -940 -595 -961 -620 -1068 -21 -87 -20 -362 0 -442 52 -197 205 -328 413 -356 51 -6 1605 -9 4552 -7 l4475 3 65 23 c134 48 217 123 279 252 l36 75 4 183 c4 199 -5 270 -44 358 -20 46 -119 211 -395 664 -42 69 -135 222 -207 340 -72 118 -166 272 -209 342 -44 70 -116 187 -160 260 -170 278 -543 883 -804 1303 -48 77 -154 248 -235 380 -179 290 -420 677 -620 995 -129 205 -447 719 -525 850 -15 25 -62 101 -105 170 -43 69 -175 285 -293 480 -118 195 -277 456 -352 580 -199 329 -205 337 -299 430 -129 128 -267 192 -450 210 -92 9 -293 11 -376 3z m227 -629 c115 -58 118 -62 570 -804 69 -113 161 -261 203 -330 140 -226 230 -372 383 -620 l151 -245 -147 -5 c-114 -4 -154 -9 -179 -22 -19 -11 -69 -70 -125 -145 -157 -215 -193 -262 -200 -263 -4 0 -37 39 -75 87 -292 371 -270 355 -498 351 -191 -4 -187 -2 -299 -141 -41 -51 -123 -154 -184 -229 l-110 -138 -78 103 c-43 56 -118 155 -166 219 -92 122 -130 157 -187 177 -44 14 -303 14 -356 0 -44 -12 -122 -87 -245 -233 -37 -45 -86 -101 -109 -126 l-42 -45 49 80 c27 44 71 116 97 160 27 44 60 98 75 120 15 22 65 103 112 180 47 77 133 217 193 310 59 94 186 296 283 450 96 154 185 296 197 315 12 19 54 85 92 145 348 552 371 583 483 644 30 17 56 31 58 31 1 0 26 -12 54 -26z m-972 -3012 c196 -249 243 -299 289 -312 20 -5 96 -10 170 -10 115 0 141 3 177 21 32 15 90 75 239 249 l197 230 168 -204 c202 -244 190 -236 383 -236 72 0 149 5 169 10 43 12 84 57 266 286 l119 152 34 -43 c80 -101 230 -274 259 -299 31 -26 32 -26 202 -26 188 0 213 7 259 71 11 16 24 29 28 29 3 0 15 -15 26 -32 10 -18 124 -204 254 -413 129 -209 269 -436 311 -505 43 -69 195 -316 340 -550 144 -234 287 -465 318 -515 180 -296 549 -902 840 -1383 83 -138 102 -176 91 -183 -20 -12 -8460 -12 -8479 1 -13 8 -12 15 9 52 44 79 476 784 706 1153 34 55 137 219 227 365 234 376 395 633 729 1165 80 127 234 373 344 549 189 304 199 317 214 298 83 -104 147 -172 170 -182 19 -7 87 -10 206 -8 l177 3 46 50 c25 28 112 132 195 233 83 100 153 182 156 181 3 0 76 -89 161 -197z%22/%3E%3C/g%3E%3C/svg%3E\" alt=\"\"><p class=\"marca\" style=\"max-width:none\">ACROS</p>\n<div class=\"codigo\">404</div><h1>No encontramos esa página</h1><p>Puede que la dirección esté mal escrita o que la página ya no exista. Desde aquí puedes volver al inicio o entrar en tu área.</p>\n<div class=\"botones\"><a class=\"boton prim\" href=\"https://acrosfi.es\">Ir al inicio</a><a class=\"boton sec\" href=\"https://acrosfi.es/area\">Entrar en mi área</a></div>\n<div class=\"pie\">Acros, tu asesoría fiscal de criptoactivos.<br>Contacta en: <a href=\"https://acrosfi.es\">acrosfi.es</a> / 668 17 00 20</div></main><script>(function(){try{var b=(window.ACROS_BACKEND||localStorage.getItem('acros_backend_url')||location.origin).replace(/\\/+$/,'');fetch(b+'/api/web/contenido').then(function(r){return r.ok?r.json():null}).then(function(d){if(!d||!d.marca||!d.marca.logo)return;var s=b+'/api/web/imagen/'+d.marca.logo,p=new Image();p.onload=function(){var l=document.querySelectorAll('img.logo');for(var k=0;k<l.length;k++)l[k].src=s;};p.src=s;}).catch(function(){})}catch(e){}})();</script></body></html>", "500": "<!DOCTYPE html><html lang=\"es\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex\"><title>Algo no ha ido bien | Acros</title>\n<script>try{var t=localStorage.getItem(\"acros_tema\");if(t===\"oscuro\"||t===\"claro\")document.documentElement.setAttribute(\"data-tema\",t);else if(/acrosfi\\.es$/.test(location.hostname))document.documentElement.setAttribute(\"data-tema\",\"claro\")}catch(e){}</script>\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%2212 -75.75 996 996%22%3E%3Cg transform=%22translate%280 827%29 scale%28.1 -.1%29%22 fill=%22%23D2601F%22%3E%3Cpath d=%22M4945 8083 c-136 -13 -249 -51 -358 -122 -136 -89 -225 -199 -414 -506 -44 -71 -135 -218 -202 -325 -132 -209 -165 -262 -346 -555 -202 -325 -235 -378 -505 -815 -145 -234 -302 -488 -350 -565 -48 -77 -124 -201 -170 -275 -46 -74 -111 -180 -145 -235 -118 -191 -380 -612 -605 -970 -124 -198 -285 -454 -357 -570 -188 -302 -299 -482 -369 -593 -58 -94 -180 -289 -309 -497 -583 -940 -595 -961 -620 -1068 -21 -87 -20 -362 0 -442 52 -197 205 -328 413 -356 51 -6 1605 -9 4552 -7 l4475 3 65 23 c134 48 217 123 279 252 l36 75 4 183 c4 199 -5 270 -44 358 -20 46 -119 211 -395 664 -42 69 -135 222 -207 340 -72 118 -166 272 -209 342 -44 70 -116 187 -160 260 -170 278 -543 883 -804 1303 -48 77 -154 248 -235 380 -179 290 -420 677 -620 995 -129 205 -447 719 -525 850 -15 25 -62 101 -105 170 -43 69 -175 285 -293 480 -118 195 -277 456 -352 580 -199 329 -205 337 -299 430 -129 128 -267 192 -450 210 -92 9 -293 11 -376 3z m227 -629 c115 -58 118 -62 570 -804 69 -113 161 -261 203 -330 140 -226 230 -372 383 -620 l151 -245 -147 -5 c-114 -4 -154 -9 -179 -22 -19 -11 -69 -70 -125 -145 -157 -215 -193 -262 -200 -263 -4 0 -37 39 -75 87 -292 371 -270 355 -498 351 -191 -4 -187 -2 -299 -141 -41 -51 -123 -154 -184 -229 l-110 -138 -78 103 c-43 56 -118 155 -166 219 -92 122 -130 157 -187 177 -44 14 -303 14 -356 0 -44 -12 -122 -87 -245 -233 -37 -45 -86 -101 -109 -126 l-42 -45 49 80 c27 44 71 116 97 160 27 44 60 98 75 120 15 22 65 103 112 180 47 77 133 217 193 310 59 94 186 296 283 450 96 154 185 296 197 315 12 19 54 85 92 145 348 552 371 583 483 644 30 17 56 31 58 31 1 0 26 -12 54 -26z m-972 -3012 c196 -249 243 -299 289 -312 20 -5 96 -10 170 -10 115 0 141 3 177 21 32 15 90 75 239 249 l197 230 168 -204 c202 -244 190 -236 383 -236 72 0 149 5 169 10 43 12 84 57 266 286 l119 152 34 -43 c80 -101 230 -274 259 -299 31 -26 32 -26 202 -26 188 0 213 7 259 71 11 16 24 29 28 29 3 0 15 -15 26 -32 10 -18 124 -204 254 -413 129 -209 269 -436 311 -505 43 -69 195 -316 340 -550 144 -234 287 -465 318 -515 180 -296 549 -902 840 -1383 83 -138 102 -176 91 -183 -20 -12 -8460 -12 -8479 1 -13 8 -12 15 9 52 44 79 476 784 706 1153 34 55 137 219 227 365 234 376 395 633 729 1165 80 127 234 373 344 549 189 304 199 317 214 298 83 -104 147 -172 170 -182 19 -7 87 -10 206 -8 l177 3 46 50 c25 28 112 132 195 233 83 100 153 182 156 181 3 0 76 -89 161 -197z%22/%3E%3C/g%3E%3C/svg%3E\"><style>\n:root { --fondo:#FBF8F2; --panel:#FFFFFF; --linea:#E6DCCD; --tinta:#335C47; --titular:#23402F; --suave:#6B655C; --acento:#A84C18; --boton:#B9541B; --boton-t:#FFFFFF; --sombra:0 10px 30px rgba(66,52,36,.10); }\n/* 28/11 (Vikn): el oscuro es el del resto de Acros (grafito) y sigue al interruptor de la web; solo donde no se sabe (páginas del servidor), al sistema */\nhtml[data-tema=\"oscuro\"] { --fondo:#2B2E2F; --panel:#35393A; --linea:#4A4F50; --tinta:#E9E4DA; --titular:#E9E4DA; --suave:#C2BBAF; --acento:#D9A066; --boton:#D9A066; --boton-t:#1C2A22; --sombra:none; }\n@media (prefers-color-scheme: dark) { html:not([data-tema]) { --fondo:#2B2E2F; --panel:#35393A; --linea:#4A4F50; --tinta:#E9E4DA; --titular:#E9E4DA; --suave:#C2BBAF; --acento:#D9A066; --boton:#D9A066; --boton-t:#1C2A22; --sombra:none; } }\n* { box-sizing:border-box; } html,body { height:100%; margin:0; }\nbody { background:var(--fondo); color:var(--tinta); font-family:'IBM Plex Sans', Helvetica, Arial, sans-serif; line-height:1.55; display:flex; align-items:center; justify-content:center; padding:24px; }\n.caja { width:100%; max-width:560px; background:var(--panel); border:1px solid var(--linea); border-top:4px solid #D2601F; border-radius:18px; box-shadow:var(--sombra); padding:36px 34px 28px; text-align:center; }\n.logo { width:58px; height:58px; display:block; margin:0 auto 6px; }\n.marca { font-family:'IBM Plex Serif', Georgia, serif; letter-spacing:.3em; font-size:18px; color:var(--titular); margin:0 0 18px; }\n.codigo { font-family:'IBM Plex Serif', Georgia, serif; font-size:72px; line-height:1; color:var(--acento); margin:6px 0 4px; font-weight:600; }\nh1 { font-family:'IBM Plex Serif', Georgia, serif; font-size:26px; line-height:1.25; color:var(--titular); margin:6px 0 10px; font-weight:600; }\np { margin:0 auto 22px; max-width:440px; color:var(--suave); font-size:15.5px; }\n.botones { display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-bottom:6px; }\n.boton { display:inline-block; padding:13px 24px; border-radius:11px; font:inherit; font-weight:600; font-size:15.5px; text-decoration:none; cursor:pointer; border:1px solid transparent; }\n.boton.prim { background:var(--boton); color:var(--boton-t); } .boton.sec { background:transparent; color:var(--tinta); border-color:var(--linea); }\n.pie { border-top:1px solid var(--linea); margin-top:24px; padding-top:14px; font-size:12.5px; color:var(--suave); }\n.pie a { color:var(--suave); }\n@media (max-width:480px) { .caja { padding:28px 20px 22px; } .codigo { font-size:58px; } h1 { font-size:22px; } .boton { width:100%; text-align:center; } }\n</style></head>\n<body><main class=\"caja\"><img class=\"logo\" src=\"data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%2212 -80 996 996%22%3E%3Cg transform=%22translate%280 827%29 scale%28.1 -.1%29%22 fill=%22%23D2601F%22%3E%3Cpath d=%22M4945 8083 c-136 -13 -249 -51 -358 -122 -136 -89 -225 -199 -414 -506 -44 -71 -135 -218 -202 -325 -132 -209 -165 -262 -346 -555 -202 -325 -235 -378 -505 -815 -145 -234 -302 -488 -350 -565 -48 -77 -124 -201 -170 -275 -46 -74 -111 -180 -145 -235 -118 -191 -380 -612 -605 -970 -124 -198 -285 -454 -357 -570 -188 -302 -299 -482 -369 -593 -58 -94 -180 -289 -309 -497 -583 -940 -595 -961 -620 -1068 -21 -87 -20 -362 0 -442 52 -197 205 -328 413 -356 51 -6 1605 -9 4552 -7 l4475 3 65 23 c134 48 217 123 279 252 l36 75 4 183 c4 199 -5 270 -44 358 -20 46 -119 211 -395 664 -42 69 -135 222 -207 340 -72 118 -166 272 -209 342 -44 70 -116 187 -160 260 -170 278 -543 883 -804 1303 -48 77 -154 248 -235 380 -179 290 -420 677 -620 995 -129 205 -447 719 -525 850 -15 25 -62 101 -105 170 -43 69 -175 285 -293 480 -118 195 -277 456 -352 580 -199 329 -205 337 -299 430 -129 128 -267 192 -450 210 -92 9 -293 11 -376 3z m227 -629 c115 -58 118 -62 570 -804 69 -113 161 -261 203 -330 140 -226 230 -372 383 -620 l151 -245 -147 -5 c-114 -4 -154 -9 -179 -22 -19 -11 -69 -70 -125 -145 -157 -215 -193 -262 -200 -263 -4 0 -37 39 -75 87 -292 371 -270 355 -498 351 -191 -4 -187 -2 -299 -141 -41 -51 -123 -154 -184 -229 l-110 -138 -78 103 c-43 56 -118 155 -166 219 -92 122 -130 157 -187 177 -44 14 -303 14 -356 0 -44 -12 -122 -87 -245 -233 -37 -45 -86 -101 -109 -126 l-42 -45 49 80 c27 44 71 116 97 160 27 44 60 98 75 120 15 22 65 103 112 180 47 77 133 217 193 310 59 94 186 296 283 450 96 154 185 296 197 315 12 19 54 85 92 145 348 552 371 583 483 644 30 17 56 31 58 31 1 0 26 -12 54 -26z m-972 -3012 c196 -249 243 -299 289 -312 20 -5 96 -10 170 -10 115 0 141 3 177 21 32 15 90 75 239 249 l197 230 168 -204 c202 -244 190 -236 383 -236 72 0 149 5 169 10 43 12 84 57 266 286 l119 152 34 -43 c80 -101 230 -274 259 -299 31 -26 32 -26 202 -26 188 0 213 7 259 71 11 16 24 29 28 29 3 0 15 -15 26 -32 10 -18 124 -204 254 -413 129 -209 269 -436 311 -505 43 -69 195 -316 340 -550 144 -234 287 -465 318 -515 180 -296 549 -902 840 -1383 83 -138 102 -176 91 -183 -20 -12 -8460 -12 -8479 1 -13 8 -12 15 9 52 44 79 476 784 706 1153 34 55 137 219 227 365 234 376 395 633 729 1165 80 127 234 373 344 549 189 304 199 317 214 298 83 -104 147 -172 170 -182 19 -7 87 -10 206 -8 l177 3 46 50 c25 28 112 132 195 233 83 100 153 182 156 181 3 0 76 -89 161 -197z%22/%3E%3C/g%3E%3C/svg%3E\" alt=\"\"><p class=\"marca\" style=\"max-width:none\">ACROS</p>\n<div class=\"codigo\">500</div><h1>Algo no ha ido bien</h1><p>Hemos tenido un problema de nuestro lado. No se ha perdido nada: inténtalo de nuevo en un momento. Si sigue pasando, escríbenos o llámanos.</p>\n<div class=\"botones\"><a class=\"boton prim\" href=\"javascript:location.reload()\">Reintentar</a><a class=\"boton sec\" href=\"https://acrosfi.es\">Ir al inicio</a></div>\n<div class=\"pie\">Acros, tu asesoría fiscal de criptoactivos.<br>Contacta en: <a href=\"https://acrosfi.es\">acrosfi.es</a> / 668 17 00 20</div></main><script>(function(){try{var b=(window.ACROS_BACKEND||localStorage.getItem('acros_backend_url')||location.origin).replace(/\\/+$/,'');fetch(b+'/api/web/contenido').then(function(r){return r.ok?r.json():null}).then(function(d){if(!d||!d.marca||!d.marca.logo)return;var s=b+'/api/web/imagen/'+d.marca.logo,p=new Image();p.onload=function(){var l=document.querySelectorAll('img.logo');for(var k=0;k<l.length;k++)l[k].src=s;};p.src=s;}).catch(function(){})}catch(e){}})();</script></body></html>"}, "en": {"404": "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex\"><title>We can't find that page | Acros</title>\n<script>try{var t=localStorage.getItem(\"acros_tema\");if(t===\"oscuro\"||t===\"claro\")document.documentElement.setAttribute(\"data-tema\",t);else if(/acrosfi\\.es$/.test(location.hostname))document.documentElement.setAttribute(\"data-tema\",\"claro\")}catch(e){}</script>\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%2212 -75.75 996 996%22%3E%3Cg transform=%22translate%280 827%29 scale%28.1 -.1%29%22 fill=%22%23D2601F%22%3E%3Cpath d=%22M4945 8083 c-136 -13 -249 -51 -358 -122 -136 -89 -225 -199 -414 -506 -44 -71 -135 -218 -202 -325 -132 -209 -165 -262 -346 -555 -202 -325 -235 -378 -505 -815 -145 -234 -302 -488 -350 -565 -48 -77 -124 -201 -170 -275 -46 -74 -111 -180 -145 -235 -118 -191 -380 -612 -605 -970 -124 -198 -285 -454 -357 -570 -188 -302 -299 -482 -369 -593 -58 -94 -180 -289 -309 -497 -583 -940 -595 -961 -620 -1068 -21 -87 -20 -362 0 -442 52 -197 205 -328 413 -356 51 -6 1605 -9 4552 -7 l4475 3 65 23 c134 48 217 123 279 252 l36 75 4 183 c4 199 -5 270 -44 358 -20 46 -119 211 -395 664 -42 69 -135 222 -207 340 -72 118 -166 272 -209 342 -44 70 -116 187 -160 260 -170 278 -543 883 -804 1303 -48 77 -154 248 -235 380 -179 290 -420 677 -620 995 -129 205 -447 719 -525 850 -15 25 -62 101 -105 170 -43 69 -175 285 -293 480 -118 195 -277 456 -352 580 -199 329 -205 337 -299 430 -129 128 -267 192 -450 210 -92 9 -293 11 -376 3z m227 -629 c115 -58 118 -62 570 -804 69 -113 161 -261 203 -330 140 -226 230 -372 383 -620 l151 -245 -147 -5 c-114 -4 -154 -9 -179 -22 -19 -11 -69 -70 -125 -145 -157 -215 -193 -262 -200 -263 -4 0 -37 39 -75 87 -292 371 -270 355 -498 351 -191 -4 -187 -2 -299 -141 -41 -51 -123 -154 -184 -229 l-110 -138 -78 103 c-43 56 -118 155 -166 219 -92 122 -130 157 -187 177 -44 14 -303 14 -356 0 -44 -12 -122 -87 -245 -233 -37 -45 -86 -101 -109 -126 l-42 -45 49 80 c27 44 71 116 97 160 27 44 60 98 75 120 15 22 65 103 112 180 47 77 133 217 193 310 59 94 186 296 283 450 96 154 185 296 197 315 12 19 54 85 92 145 348 552 371 583 483 644 30 17 56 31 58 31 1 0 26 -12 54 -26z m-972 -3012 c196 -249 243 -299 289 -312 20 -5 96 -10 170 -10 115 0 141 3 177 21 32 15 90 75 239 249 l197 230 168 -204 c202 -244 190 -236 383 -236 72 0 149 5 169 10 43 12 84 57 266 286 l119 152 34 -43 c80 -101 230 -274 259 -299 31 -26 32 -26 202 -26 188 0 213 7 259 71 11 16 24 29 28 29 3 0 15 -15 26 -32 10 -18 124 -204 254 -413 129 -209 269 -436 311 -505 43 -69 195 -316 340 -550 144 -234 287 -465 318 -515 180 -296 549 -902 840 -1383 83 -138 102 -176 91 -183 -20 -12 -8460 -12 -8479 1 -13 8 -12 15 9 52 44 79 476 784 706 1153 34 55 137 219 227 365 234 376 395 633 729 1165 80 127 234 373 344 549 189 304 199 317 214 298 83 -104 147 -172 170 -182 19 -7 87 -10 206 -8 l177 3 46 50 c25 28 112 132 195 233 83 100 153 182 156 181 3 0 76 -89 161 -197z%22/%3E%3C/g%3E%3C/svg%3E\"><style>\n:root { --fondo:#FBF8F2; --panel:#FFFFFF; --linea:#E6DCCD; --tinta:#335C47; --titular:#23402F; --suave:#6B655C; --acento:#A84C18; --boton:#B9541B; --boton-t:#FFFFFF; --sombra:0 10px 30px rgba(66,52,36,.10); }\n/* 28/11 (Vikn): el oscuro es el del resto de Acros (grafito) y sigue al interruptor de la web; solo donde no se sabe (páginas del servidor), al sistema */\nhtml[data-tema=\"oscuro\"] { --fondo:#2B2E2F; --panel:#35393A; --linea:#4A4F50; --tinta:#E9E4DA; --titular:#E9E4DA; --suave:#C2BBAF; --acento:#D9A066; --boton:#D9A066; --boton-t:#1C2A22; --sombra:none; }\n@media (prefers-color-scheme: dark) { html:not([data-tema]) { --fondo:#2B2E2F; --panel:#35393A; --linea:#4A4F50; --tinta:#E9E4DA; --titular:#E9E4DA; --suave:#C2BBAF; --acento:#D9A066; --boton:#D9A066; --boton-t:#1C2A22; --sombra:none; } }\n* { box-sizing:border-box; } html,body { height:100%; margin:0; }\nbody { background:var(--fondo); color:var(--tinta); font-family:'IBM Plex Sans', Helvetica, Arial, sans-serif; line-height:1.55; display:flex; align-items:center; justify-content:center; padding:24px; }\n.caja { width:100%; max-width:560px; background:var(--panel); border:1px solid var(--linea); border-top:4px solid #D2601F; border-radius:18px; box-shadow:var(--sombra); padding:36px 34px 28px; text-align:center; }\n.logo { width:58px; height:58px; display:block; margin:0 auto 6px; }\n.marca { font-family:'IBM Plex Serif', Georgia, serif; letter-spacing:.3em; font-size:18px; color:var(--titular); margin:0 0 18px; }\n.codigo { font-family:'IBM Plex Serif', Georgia, serif; font-size:72px; line-height:1; color:var(--acento); margin:6px 0 4px; font-weight:600; }\nh1 { font-family:'IBM Plex Serif', Georgia, serif; font-size:26px; line-height:1.25; color:var(--titular); margin:6px 0 10px; font-weight:600; }\np { margin:0 auto 22px; max-width:440px; color:var(--suave); font-size:15.5px; }\n.botones { display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-bottom:6px; }\n.boton { display:inline-block; padding:13px 24px; border-radius:11px; font:inherit; font-weight:600; font-size:15.5px; text-decoration:none; cursor:pointer; border:1px solid transparent; }\n.boton.prim { background:var(--boton); color:var(--boton-t); } .boton.sec { background:transparent; color:var(--tinta); border-color:var(--linea); }\n.pie { border-top:1px solid var(--linea); margin-top:24px; padding-top:14px; font-size:12.5px; color:var(--suave); }\n.pie a { color:var(--suave); }\n@media (max-width:480px) { .caja { padding:28px 20px 22px; } .codigo { font-size:58px; } h1 { font-size:22px; } .boton { width:100%; text-align:center; } }\n</style></head>\n<body><main class=\"caja\"><img class=\"logo\" src=\"data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%2212 -80 996 996%22%3E%3Cg transform=%22translate%280 827%29 scale%28.1 -.1%29%22 fill=%22%23D2601F%22%3E%3Cpath d=%22M4945 8083 c-136 -13 -249 -51 -358 -122 -136 -89 -225 -199 -414 -506 -44 -71 -135 -218 -202 -325 -132 -209 -165 -262 -346 -555 -202 -325 -235 -378 -505 -815 -145 -234 -302 -488 -350 -565 -48 -77 -124 -201 -170 -275 -46 -74 -111 -180 -145 -235 -118 -191 -380 -612 -605 -970 -124 -198 -285 -454 -357 -570 -188 -302 -299 -482 -369 -593 -58 -94 -180 -289 -309 -497 -583 -940 -595 -961 -620 -1068 -21 -87 -20 -362 0 -442 52 -197 205 -328 413 -356 51 -6 1605 -9 4552 -7 l4475 3 65 23 c134 48 217 123 279 252 l36 75 4 183 c4 199 -5 270 -44 358 -20 46 -119 211 -395 664 -42 69 -135 222 -207 340 -72 118 -166 272 -209 342 -44 70 -116 187 -160 260 -170 278 -543 883 -804 1303 -48 77 -154 248 -235 380 -179 290 -420 677 -620 995 -129 205 -447 719 -525 850 -15 25 -62 101 -105 170 -43 69 -175 285 -293 480 -118 195 -277 456 -352 580 -199 329 -205 337 -299 430 -129 128 -267 192 -450 210 -92 9 -293 11 -376 3z m227 -629 c115 -58 118 -62 570 -804 69 -113 161 -261 203 -330 140 -226 230 -372 383 -620 l151 -245 -147 -5 c-114 -4 -154 -9 -179 -22 -19 -11 -69 -70 -125 -145 -157 -215 -193 -262 -200 -263 -4 0 -37 39 -75 87 -292 371 -270 355 -498 351 -191 -4 -187 -2 -299 -141 -41 -51 -123 -154 -184 -229 l-110 -138 -78 103 c-43 56 -118 155 -166 219 -92 122 -130 157 -187 177 -44 14 -303 14 -356 0 -44 -12 -122 -87 -245 -233 -37 -45 -86 -101 -109 -126 l-42 -45 49 80 c27 44 71 116 97 160 27 44 60 98 75 120 15 22 65 103 112 180 47 77 133 217 193 310 59 94 186 296 283 450 96 154 185 296 197 315 12 19 54 85 92 145 348 552 371 583 483 644 30 17 56 31 58 31 1 0 26 -12 54 -26z m-972 -3012 c196 -249 243 -299 289 -312 20 -5 96 -10 170 -10 115 0 141 3 177 21 32 15 90 75 239 249 l197 230 168 -204 c202 -244 190 -236 383 -236 72 0 149 5 169 10 43 12 84 57 266 286 l119 152 34 -43 c80 -101 230 -274 259 -299 31 -26 32 -26 202 -26 188 0 213 7 259 71 11 16 24 29 28 29 3 0 15 -15 26 -32 10 -18 124 -204 254 -413 129 -209 269 -436 311 -505 43 -69 195 -316 340 -550 144 -234 287 -465 318 -515 180 -296 549 -902 840 -1383 83 -138 102 -176 91 -183 -20 -12 -8460 -12 -8479 1 -13 8 -12 15 9 52 44 79 476 784 706 1153 34 55 137 219 227 365 234 376 395 633 729 1165 80 127 234 373 344 549 189 304 199 317 214 298 83 -104 147 -172 170 -182 19 -7 87 -10 206 -8 l177 3 46 50 c25 28 112 132 195 233 83 100 153 182 156 181 3 0 76 -89 161 -197z%22/%3E%3C/g%3E%3C/svg%3E\" alt=\"\"><p class=\"marca\" style=\"max-width:none\">ACROS</p>\n<div class=\"codigo\">404</div><h1>We can't find that page</h1><p>The address may be misspelled or the page may no longer exist. From here you can go back home or enter your area.</p>\n<div class=\"botones\"><a class=\"boton prim\" href=\"https://acrosfi.es\">Go to the homepage</a><a class=\"boton sec\" href=\"https://acrosfi.es/area\">Enter my area</a></div>\n<div class=\"pie\">Acros, your crypto-asset tax advisory.<br>Contact: <a href=\"https://acrosfi.es\">acrosfi.es</a> / +34 668 17 00 20</div></main><script>(function(){try{var b=(window.ACROS_BACKEND||localStorage.getItem('acros_backend_url')||location.origin).replace(/\\/+$/,'');fetch(b+'/api/web/contenido').then(function(r){return r.ok?r.json():null}).then(function(d){if(!d||!d.marca||!d.marca.logo)return;var s=b+'/api/web/imagen/'+d.marca.logo,p=new Image();p.onload=function(){var l=document.querySelectorAll('img.logo');for(var k=0;k<l.length;k++)l[k].src=s;};p.src=s;}).catch(function(){})}catch(e){}})();</script></body></html>", "500": "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex\"><title>Something went wrong | Acros</title>\n<script>try{var t=localStorage.getItem(\"acros_tema\");if(t===\"oscuro\"||t===\"claro\")document.documentElement.setAttribute(\"data-tema\",t);else if(/acrosfi\\.es$/.test(location.hostname))document.documentElement.setAttribute(\"data-tema\",\"claro\")}catch(e){}</script>\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%2212 -75.75 996 996%22%3E%3Cg transform=%22translate%280 827%29 scale%28.1 -.1%29%22 fill=%22%23D2601F%22%3E%3Cpath d=%22M4945 8083 c-136 -13 -249 -51 -358 -122 -136 -89 -225 -199 -414 -506 -44 -71 -135 -218 -202 -325 -132 -209 -165 -262 -346 -555 -202 -325 -235 -378 -505 -815 -145 -234 -302 -488 -350 -565 -48 -77 -124 -201 -170 -275 -46 -74 -111 -180 -145 -235 -118 -191 -380 -612 -605 -970 -124 -198 -285 -454 -357 -570 -188 -302 -299 -482 -369 -593 -58 -94 -180 -289 -309 -497 -583 -940 -595 -961 -620 -1068 -21 -87 -20 -362 0 -442 52 -197 205 -328 413 -356 51 -6 1605 -9 4552 -7 l4475 3 65 23 c134 48 217 123 279 252 l36 75 4 183 c4 199 -5 270 -44 358 -20 46 -119 211 -395 664 -42 69 -135 222 -207 340 -72 118 -166 272 -209 342 -44 70 -116 187 -160 260 -170 278 -543 883 -804 1303 -48 77 -154 248 -235 380 -179 290 -420 677 -620 995 -129 205 -447 719 -525 850 -15 25 -62 101 -105 170 -43 69 -175 285 -293 480 -118 195 -277 456 -352 580 -199 329 -205 337 -299 430 -129 128 -267 192 -450 210 -92 9 -293 11 -376 3z m227 -629 c115 -58 118 -62 570 -804 69 -113 161 -261 203 -330 140 -226 230 -372 383 -620 l151 -245 -147 -5 c-114 -4 -154 -9 -179 -22 -19 -11 -69 -70 -125 -145 -157 -215 -193 -262 -200 -263 -4 0 -37 39 -75 87 -292 371 -270 355 -498 351 -191 -4 -187 -2 -299 -141 -41 -51 -123 -154 -184 -229 l-110 -138 -78 103 c-43 56 -118 155 -166 219 -92 122 -130 157 -187 177 -44 14 -303 14 -356 0 -44 -12 -122 -87 -245 -233 -37 -45 -86 -101 -109 -126 l-42 -45 49 80 c27 44 71 116 97 160 27 44 60 98 75 120 15 22 65 103 112 180 47 77 133 217 193 310 59 94 186 296 283 450 96 154 185 296 197 315 12 19 54 85 92 145 348 552 371 583 483 644 30 17 56 31 58 31 1 0 26 -12 54 -26z m-972 -3012 c196 -249 243 -299 289 -312 20 -5 96 -10 170 -10 115 0 141 3 177 21 32 15 90 75 239 249 l197 230 168 -204 c202 -244 190 -236 383 -236 72 0 149 5 169 10 43 12 84 57 266 286 l119 152 34 -43 c80 -101 230 -274 259 -299 31 -26 32 -26 202 -26 188 0 213 7 259 71 11 16 24 29 28 29 3 0 15 -15 26 -32 10 -18 124 -204 254 -413 129 -209 269 -436 311 -505 43 -69 195 -316 340 -550 144 -234 287 -465 318 -515 180 -296 549 -902 840 -1383 83 -138 102 -176 91 -183 -20 -12 -8460 -12 -8479 1 -13 8 -12 15 9 52 44 79 476 784 706 1153 34 55 137 219 227 365 234 376 395 633 729 1165 80 127 234 373 344 549 189 304 199 317 214 298 83 -104 147 -172 170 -182 19 -7 87 -10 206 -8 l177 3 46 50 c25 28 112 132 195 233 83 100 153 182 156 181 3 0 76 -89 161 -197z%22/%3E%3C/g%3E%3C/svg%3E\"><style>\n:root { --fondo:#FBF8F2; --panel:#FFFFFF; --linea:#E6DCCD; --tinta:#335C47; --titular:#23402F; --suave:#6B655C; --acento:#A84C18; --boton:#B9541B; --boton-t:#FFFFFF; --sombra:0 10px 30px rgba(66,52,36,.10); }\n/* 28/11 (Vikn): el oscuro es el del resto de Acros (grafito) y sigue al interruptor de la web; solo donde no se sabe (páginas del servidor), al sistema */\nhtml[data-tema=\"oscuro\"] { --fondo:#2B2E2F; --panel:#35393A; --linea:#4A4F50; --tinta:#E9E4DA; --titular:#E9E4DA; --suave:#C2BBAF; --acento:#D9A066; --boton:#D9A066; --boton-t:#1C2A22; --sombra:none; }\n@media (prefers-color-scheme: dark) { html:not([data-tema]) { --fondo:#2B2E2F; --panel:#35393A; --linea:#4A4F50; --tinta:#E9E4DA; --titular:#E9E4DA; --suave:#C2BBAF; --acento:#D9A066; --boton:#D9A066; --boton-t:#1C2A22; --sombra:none; } }\n* { box-sizing:border-box; } html,body { height:100%; margin:0; }\nbody { background:var(--fondo); color:var(--tinta); font-family:'IBM Plex Sans', Helvetica, Arial, sans-serif; line-height:1.55; display:flex; align-items:center; justify-content:center; padding:24px; }\n.caja { width:100%; max-width:560px; background:var(--panel); border:1px solid var(--linea); border-top:4px solid #D2601F; border-radius:18px; box-shadow:var(--sombra); padding:36px 34px 28px; text-align:center; }\n.logo { width:58px; height:58px; display:block; margin:0 auto 6px; }\n.marca { font-family:'IBM Plex Serif', Georgia, serif; letter-spacing:.3em; font-size:18px; color:var(--titular); margin:0 0 18px; }\n.codigo { font-family:'IBM Plex Serif', Georgia, serif; font-size:72px; line-height:1; color:var(--acento); margin:6px 0 4px; font-weight:600; }\nh1 { font-family:'IBM Plex Serif', Georgia, serif; font-size:26px; line-height:1.25; color:var(--titular); margin:6px 0 10px; font-weight:600; }\np { margin:0 auto 22px; max-width:440px; color:var(--suave); font-size:15.5px; }\n.botones { display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-bottom:6px; }\n.boton { display:inline-block; padding:13px 24px; border-radius:11px; font:inherit; font-weight:600; font-size:15.5px; text-decoration:none; cursor:pointer; border:1px solid transparent; }\n.boton.prim { background:var(--boton); color:var(--boton-t); } .boton.sec { background:transparent; color:var(--tinta); border-color:var(--linea); }\n.pie { border-top:1px solid var(--linea); margin-top:24px; padding-top:14px; font-size:12.5px; color:var(--suave); }\n.pie a { color:var(--suave); }\n@media (max-width:480px) { .caja { padding:28px 20px 22px; } .codigo { font-size:58px; } h1 { font-size:22px; } .boton { width:100%; text-align:center; } }\n</style></head>\n<body><main class=\"caja\"><img class=\"logo\" src=\"data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%2212 -80 996 996%22%3E%3Cg transform=%22translate%280 827%29 scale%28.1 -.1%29%22 fill=%22%23D2601F%22%3E%3Cpath d=%22M4945 8083 c-136 -13 -249 -51 -358 -122 -136 -89 -225 -199 -414 -506 -44 -71 -135 -218 -202 -325 -132 -209 -165 -262 -346 -555 -202 -325 -235 -378 -505 -815 -145 -234 -302 -488 -350 -565 -48 -77 -124 -201 -170 -275 -46 -74 -111 -180 -145 -235 -118 -191 -380 -612 -605 -970 -124 -198 -285 -454 -357 -570 -188 -302 -299 -482 -369 -593 -58 -94 -180 -289 -309 -497 -583 -940 -595 -961 -620 -1068 -21 -87 -20 -362 0 -442 52 -197 205 -328 413 -356 51 -6 1605 -9 4552 -7 l4475 3 65 23 c134 48 217 123 279 252 l36 75 4 183 c4 199 -5 270 -44 358 -20 46 -119 211 -395 664 -42 69 -135 222 -207 340 -72 118 -166 272 -209 342 -44 70 -116 187 -160 260 -170 278 -543 883 -804 1303 -48 77 -154 248 -235 380 -179 290 -420 677 -620 995 -129 205 -447 719 -525 850 -15 25 -62 101 -105 170 -43 69 -175 285 -293 480 -118 195 -277 456 -352 580 -199 329 -205 337 -299 430 -129 128 -267 192 -450 210 -92 9 -293 11 -376 3z m227 -629 c115 -58 118 -62 570 -804 69 -113 161 -261 203 -330 140 -226 230 -372 383 -620 l151 -245 -147 -5 c-114 -4 -154 -9 -179 -22 -19 -11 -69 -70 -125 -145 -157 -215 -193 -262 -200 -263 -4 0 -37 39 -75 87 -292 371 -270 355 -498 351 -191 -4 -187 -2 -299 -141 -41 -51 -123 -154 -184 -229 l-110 -138 -78 103 c-43 56 -118 155 -166 219 -92 122 -130 157 -187 177 -44 14 -303 14 -356 0 -44 -12 -122 -87 -245 -233 -37 -45 -86 -101 -109 -126 l-42 -45 49 80 c27 44 71 116 97 160 27 44 60 98 75 120 15 22 65 103 112 180 47 77 133 217 193 310 59 94 186 296 283 450 96 154 185 296 197 315 12 19 54 85 92 145 348 552 371 583 483 644 30 17 56 31 58 31 1 0 26 -12 54 -26z m-972 -3012 c196 -249 243 -299 289 -312 20 -5 96 -10 170 -10 115 0 141 3 177 21 32 15 90 75 239 249 l197 230 168 -204 c202 -244 190 -236 383 -236 72 0 149 5 169 10 43 12 84 57 266 286 l119 152 34 -43 c80 -101 230 -274 259 -299 31 -26 32 -26 202 -26 188 0 213 7 259 71 11 16 24 29 28 29 3 0 15 -15 26 -32 10 -18 124 -204 254 -413 129 -209 269 -436 311 -505 43 -69 195 -316 340 -550 144 -234 287 -465 318 -515 180 -296 549 -902 840 -1383 83 -138 102 -176 91 -183 -20 -12 -8460 -12 -8479 1 -13 8 -12 15 9 52 44 79 476 784 706 1153 34 55 137 219 227 365 234 376 395 633 729 1165 80 127 234 373 344 549 189 304 199 317 214 298 83 -104 147 -172 170 -182 19 -7 87 -10 206 -8 l177 3 46 50 c25 28 112 132 195 233 83 100 153 182 156 181 3 0 76 -89 161 -197z%22/%3E%3C/g%3E%3C/svg%3E\" alt=\"\"><p class=\"marca\" style=\"max-width:none\">ACROS</p>\n<div class=\"codigo\">500</div><h1>Something went wrong</h1><p>We had a problem on our side. Nothing has been lost: please try again in a moment. If it keeps happening, write or call us.</p>\n<div class=\"botones\"><a class=\"boton prim\" href=\"javascript:location.reload()\">Try again</a><a class=\"boton sec\" href=\"https://acrosfi.es\">Go to the homepage</a></div>\n<div class=\"pie\">Acros, your crypto-asset tax advisory.<br>Contact: <a href=\"https://acrosfi.es\">acrosfi.es</a> / +34 668 17 00 20</div></main><script>(function(){try{var b=(window.ACROS_BACKEND||localStorage.getItem('acros_backend_url')||location.origin).replace(/\\/+$/,'');fetch(b+'/api/web/contenido').then(function(r){return r.ok?r.json():null}).then(function(d){if(!d||!d.marca||!d.marca.logo)return;var s=b+'/api/web/imagen/'+d.marca.logo,p=new Image();p.onload=function(){var l=document.querySelectorAll('img.logo');for(var k=0;k<l.length;k++)l[k].src=s;};p.src=s;}).catch(function(){})}catch(e){}})();</script></body></html>"}};
 function pideHTML(req) { const a = String(req.headers.accept || ''); return a.includes('text/html') && !a.includes('application/json'); }
-function paginaError(req, codigo) { const i = /^en\b/i.test(String(req.headers['accept-language'] || '')) ? 'en' : 'es'; return PAGINAS_ERROR[i][codigo]; }
+function paginaError(req, codigo) { const i = /^en\b/i.test(String(req.headers['accept-language'] || '')) ? 'en' : 'es'; return conTelAcros(PAGINAS_ERROR[i][codigo]); }
 
 // ================================================================
 // ARCHIVOS EN EL CHAT (29/10, Vikn)
@@ -10222,7 +10530,7 @@ app.post('/api/admin/clientes/:id(\\d+)/correo', requiereSesionAsesor, async (re
 // y reconoce el archivo en el navegador antes de subirlo. Semilla: los formatos que ya reconoce el conversor del despacho.
 // Cualquier asesor añade ejemplos; borrar o corregir, encargados y administradores.
 // ================================================================
-const TIPOS_DOC_RECONOCER = ['exchange', 'banco', 'certificado', 'wallet', 'contrato', 'otro'];
+const TIPOS_DOC_RECONOCER = ['exchange', 'banco', 'certificado', 'wallet', 'contrato', 'otro', 'informe_fiscal'];   // 08/12: informe_fiscal, para el Lector de Informes
 const SEMILLA_FORMATOS = [
   ['Binance', 'exchange', ['utc_time', 'operation', 'coin', 'change'], 'csv', '', 'Historial de transacciones (ledger)'],
   ['BingX', 'exchange', ['uid', 'order no.', 'pair', 'fee coin'], 'xlsx', 'order_history*', 'Order_History'],
@@ -10416,7 +10724,7 @@ function correoBienvenidaSimulacros(correo, token, quiereAsesor) {
   if (!brevoActivo()) return;
   const volver = SITE_URL ? SITE_URL + '/simulador?volver=' + token : null;
   const baja = SITE_URL ? SITE_URL + '/simulador?baja=' + token : null;
-  const c = plantillaCorreo({
+  const c = plantillaCorreo({ cli: ['simulacros_cartera', {}],
     titulo: 'Tu cartera está guardada',
     parrafos: ['Hola:', 'Ya puedes ver los escenarios de tu cartera en SimulAcros, el simulador fiscal de Acros. La hemos guardado para que vuelvas cuando quieras sin subir nada otra vez.',
       'Te avisaremos antes del 31 de diciembre y cada vez que haya novedades o maneras de optimizar tu resultado fiscal.',
@@ -10425,7 +10733,7 @@ function correoBienvenidaSimulacros(correo, token, quiereAsesor) {
     boton: volver ? { texto: 'Volver a mi cartera', url: volver } : null,
     nota: baja ? 'Si no quieres recibir más correos del simulador, date de baja aquí: ' + baja : 'Si no has sido tú, ignora este correo.',
   });
-  enviarCorreo(correo, 'Tu cartera está guardada en SimulAcros', c.html, c.texto)
+  enviarCorreo(correo, c.asunto || 'Tu cartera está guardada en SimulAcros', c.html, c.texto)
     .catch(err => console.error('Correo del simulador no enviado:', err.message));
 }
 
@@ -10923,7 +11231,7 @@ figure{margin:0}figcaption{font-size:13px;margin-top:6px}
 .ar-faq{border:1px solid var(--linea);border-radius:14px;background:var(--panel);padding:2px 18px}
 .ar-faq summary{min-height:48px;display:flex;align-items:center;font-weight:700;color:var(--titular);cursor:pointer}.ar-faq p{margin:0 0 14px}
 .ar-rec{border-radius:16px;padding:18px 20px;display:flex;gap:12px;background:var(--circulo);color:var(--suave)}
-.ar-rec.achatado{flex-wrap:wrap;align-items:center;justify-content:space-between}.ar-rec.cuadrado{flex-direction:column}
+.ar-rec.achatado{flex-wrap:wrap;align-items:center;justify-content:space-between}.ar-rec.cuadrado{flex-direction:column}.ar-rec.cuadrado .txt{flex:0 0 auto}
 .ar-rec.verde{background:#23402F;color:#E9E2D6}.ar-rec.verde strong{color:#FBF8F2}
 .ar-rec strong{font-size:17px;color:var(--titular)}.ar-rec .txt{display:flex;flex-direction:column;gap:4px;flex:1 1 260px;font-size:15px;line-height:1.5}
 .ar-btn{display:inline-flex;align-items:center;justify-content:center;min-height:42px;padding:0 16px;border-radius:12px;font-size:15px;background:var(--tinta);color:var(--fondo);font-weight:700;text-decoration:none;border:none}
@@ -10990,6 +11298,26 @@ html[data-tema="oscuro"] .interruptor-tema-header .icono-sol{opacity:0}html[data
 .sello-cookies{font-size:11.5px;color:var(--suave);border:1px solid var(--linea);border-radius:999px;padding:4px 12px}
 @media (max-width:1060px){.nav .nav-secundario{display:none}.tira-secciones{display:block;border-top:1px solid var(--linea)}.tira-pista{display:flex;gap:18px;overflow-x:auto;padding:10px 24px;font-size:14px;white-space:nowrap}.tira-pista a{color:var(--suave);text-decoration:none}.tira-pista a[aria-current]{color:var(--tinta);font-weight:600}}
 @media (max-width:600px){.cabecera-inner{padding:10px 16px;gap:10px}.tira-pista{padding:8px 16px}}
+.logo-con-blog{display:inline-flex;align-items:center;flex:none}
+.logo-blog{display:inline-flex;align-items:center;margin-left:12px;padding-left:12px;border-left:1.5px solid var(--linea);font-weight:700;font-size:17px;color:var(--acento);letter-spacing:.01em}
+.bp-cab{padding:6px 0 6px}
+.bp-ultimo{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:0 44px;margin-top:14px;border-top:1px solid var(--linea)}
+.bp-lead{border-top:0!important;margin:0!important;padding-top:22px!important}
+.bp-lead h2{font-size:34px;line-height:1.15;margin:4px 0 0;color:var(--titular)}.bp-lead h2 a{color:inherit;text-decoration:none}
+.bp-lead p{font-size:18px;line-height:1.5;margin:6px 0 0}.bp-lead small{display:block;margin-top:8px;color:var(--suave)}
+.bp-lado{display:flex;flex-direction:column}
+.bp-item{padding:18px 0;border-bottom:1px solid var(--linea)}.bp-item:last-child{border-bottom:0}
+.bp-tipo{display:block;font-size:12.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--acento);margin-bottom:4px}
+.bp-item a{font-size:18px;font-weight:700;line-height:1.3;color:var(--titular);text-decoration:none}
+.bp-item small{display:block;margin-top:4px;color:var(--suave);font-size:13.5px}
+.bp-sec{margin-top:40px}
+.bp-guias{margin:40px 0 0}.bp-guias .fila{margin-top:2px}
+.bp-sec-cab{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--linea);padding-bottom:10px}
+.bp-sec-cab h2{margin:0;font-size:22px;color:var(--titular)}.bp-sec-cab a{font-size:15px;font-weight:600;color:var(--acento)}
+.bp-preg{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 40px}
+.bp-preg li{padding:16px 0;border-bottom:1px solid var(--linea)}.bp-preg a{font-size:17px;font-weight:600;color:var(--titular);text-decoration:none;line-height:1.35}
+.bp-preg small{display:block;margin-top:4px;color:var(--suave);font-size:13.5px}
+@media (max-width:820px){.bp-ultimo{grid-template-columns:minmax(0,1fr)}.bp-preg{grid-template-columns:minmax(0,1fr)}.bp-lead h2{font-size:27px}}
 @media (max-width:760px){.ar-col{position:static;max-width:none}.ar-main{padding:20px 16px 48px}.ar-cuerpo h2{font-size:24px}}
 `;
 // 19/11 (Vikn): la cabecera y el pie son los del resto de acrosfi.es (logo, menú, modo oscuro, «Accede a tu área», pie legal)
@@ -11005,7 +11333,9 @@ async function imagenCompartir(clave) {
 // 04/12 (Bernardo, por Acros 8): mientras una pregunta, artículo o guía no tenga su imagen dibujada, y siempre en los índices,
 // va la imagen de la marca de su sección (web/marca/compartir/, la sirve Pages). Antes no se ponía og:image y LinkedIn cogía
 // la primera imagen de la página: en las preguntas, la foto de quien responde.
-const COMP_MARCA = { articulo: ['articulos', 'Acros: artículos de fiscalidad cripto'], guia: ['guias', 'Acros: guías por exchange para tu renta cripto'], preguntas: ['preguntas', 'Acros: preguntas sobre cripto e impuestos'] };
+// 04/12 (14:54, Bernardo): en las preguntas, la imagen dice solo «Preguntas y respuestas»; la pregunta ya va en el título de
+// la tarjeta (LinkedIn la enseña en pequeño, al lado). Es la misma para el índice y para todas las preguntas.
+const COMP_MARCA = { articulo: ['articulos', 'Acros: artículos de fiscalidad cripto'], guia: ['guias', 'Acros: guías por exchange para tu renta cripto'], preguntas: ['preguntas-y-respuestas', 'Acros: preguntas y respuestas'] };
 function metasCompartir(imagen, alt, actual) {
   const dibujada = /^[a-f0-9]{32}$/.test(String(imagen || ''));
   if (!dibujada && !COMP_MARCA[actual]) return '<meta property="og:site_name" content="Acros"><meta name="twitter:card" content="summary">';
@@ -11015,28 +11345,37 @@ function metasCompartir(imagen, alt, actual) {
     '<meta property="og:image:width" content="' + COMP_ANCHO + '"><meta property="og:image:height" content="' + COMP_ALTO + '">' + (alt ? '<meta property="og:image:alt" content="' + ESC_HTML(String(alt).slice(0, 300)) + '">' : '') +
     '<meta name="twitter:card" content="summary_large_image"><meta name="twitter:image" content="' + url + '">';
 }
-function marco({ titulo, descripcion, canonico, cuerpo, jsonld, md, actual, previa, compartir }) {
+// 04/12 (14:54, Bernardo): al compartir, el título de la tarjeta es solo la pregunta (o el título del artículo o la guía),
+// sin «| Acros»: «social». El <title> lo conserva, para Google, la pestaña y las IA.
+function marco({ titulo, social, descripcion, canonico, cuerpo, jsonld, md, actual, previa, compartir, editar }) {
   const base = artUrlBase();
-  const enlaces = [['/inicio#servicios', 'Servicios', ''], ['/simulador', 'SimulAcros', ''], ['/articulos', 'Artículos', 'articulo'], ['/guias', 'Guías', 'guia'], ['/preguntas', 'Preguntas', 'preguntas'], ['/inicio#nosotros', 'Nosotros', ''], ['/inicio#contacto', 'Contacto', '']]
-    .map(([h, t, k]) => '<a href="' + h + '"' + (k && k === actual ? ' aria-current="page"' : '') + '>' + t + '</a>').join('');
-  const cabecera = '<header class="cabecera"><div class="contenedor cabecera-inner"><a class="logo" href="/inicio" aria-label="Acros — ir al inicio"><span class="logo-marca">' + ART_LOGO + '</span><span class="logo-nombre">Acros</span></a>' +
-    '<nav class="nav" aria-label="Navegación principal"><div class="nav-secundario">' + enlaces + '</div>' +
+  // 06/12 (Bernardo): el blog es una sección aparte de Acros, con su cabecera (Portada, Artículos, Guías, Preguntas) y «Blog»
+  // junto al logo. Sus textos (y los del pie, los mismos que en el resto de la web) se cambian en el panel: «Editar la web».
+  const D = twDe({ editar }), T = (k, d) => twTexto(D, k, d);
+  const enlaces = [['/blog', 'blog.cab.portada', 'Portada', 'portada'], ['/articulos', 'blog.cab.articulos', 'Artículos', 'articulo'], ['/guias', 'blog.cab.guias', 'Guías', 'guia'], ['/preguntas', 'blog.cab.preguntas', 'Preguntas', 'preguntas']]
+    .map(([h, k, t, a]) => '<a href="' + h + '"' + (a === actual ? ' aria-current="page"' : '') + ' data-texto="' + k + '">' + T(k, t) + '</a>').join('');
+  const cabecera = '<header class="cabecera"><div class="contenedor cabecera-inner"><span class="logo-con-blog"><a class="logo" href="/inicio" aria-label="Acros — ir al inicio"><span class="logo-marca">' + ART_LOGO + '</span><span class="logo-nombre">Acros</span></a>' +
+    '<a class="logo-blog" href="/blog" data-texto="blog.cab.blog">' + T('blog.cab.blog', 'Blog') + '</a></span>' +
+    '<nav class="nav" aria-label="Navegación del blog"><div class="nav-secundario">' + enlaces + '</div>' +
     '<button class="interruptor-tema-header" id="alternar-tema" type="button" aria-label="Modo claro / oscuro">' + ART_SOL + ART_LUNA + '</button>' +
-    '<a class="acceso" href="/area?login=1">Accede a tu área</a></nav></div>' +
-    '<nav class="tira-secciones" aria-label="Secciones"><div class="tira-pista">' + enlaces + '</div></nav></header>';
-  const pie = '<footer class="pie"><div class="contenedor"><div class="pie-inner"><span>© ' + new Date().getFullYear() + ' Acros</span><span class="sello-cookies">Sin cookies de seguimiento — nada que aceptar</span>' +
-    '<div class="pie-legal"><a href="/legal#aviso-legal">Aviso legal</a><a href="/legal#privacidad">Privacidad</a><a href="/legal#cookies">Cookies</a><a href="/legal#condiciones">Condiciones de contratación</a></div></div></div></footer>';
+    '<a class="acceso" href="/area?login=1" data-texto="web.nav_acceso">' + T('web.nav_acceso', 'Accede a tu área') + '</a></nav></div>' +
+    '<nav class="tira-secciones" aria-label="Secciones del blog"><div class="tira-pista">' + enlaces + '</div></nav></header>';
+  const pie = '<footer class="pie"><div class="contenedor"><div class="pie-inner"><span>© ' + new Date().getFullYear() + ' Acros</span><span class="sello-cookies" data-texto="web.pie_sincookies">' + T('web.pie_sincookies', 'Sin cookies de seguimiento — nada que aceptar') + '</span>' +
+    '<div class="pie-legal">' + [['/legal#aviso-legal', 'web.pie_aviso', 'Aviso legal'], ['/legal#privacidad', 'web.pie_priv', 'Privacidad'], ['/legal#cookies', 'web.pie_cookies', 'Cookies'], ['/legal#condiciones', 'web.pie_cond', 'Condiciones de contratación']]
+      .map(([h, k, t]) => '<a href="' + h + '" data-texto="' + k + '">' + T(k, t) + '</a>').join('') + '</div></div></div></footer>';
+  if (editar) previa = true;   // la página del editor no la indexa nadie
   return '<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">' +
     '<title>' + ESC_HTML(titulo) + '</title><meta name="description" content="' + ESC_HTML(descripcion || '') + '">' +
     (previa ? '<meta name="robots" content="noindex">' : '<link rel="canonical" href="' + ESC_HTML(base + canonico) + '">') +
     (md ? '<link rel="alternate" type="text/markdown" href="' + ESC_HTML(md) + '">' : '') +
-    '<meta property="og:type" content="article"><meta property="og:title" content="' + ESC_HTML(titulo) + '"><meta property="og:description" content="' + ESC_HTML(descripcion || '') + '"><meta property="og:url" content="' + ESC_HTML(base + canonico) + '"><meta property="og:locale" content="es_ES">' + (previa ? '' : metasCompartir(compartir, titulo, actual)) +
+    '<meta property="og:type" content="article"><meta property="og:title" content="' + ESC_HTML(social || titulo) + '"><meta property="og:description" content="' + ESC_HTML(descripcion || '') + '"><meta property="og:url" content="' + ESC_HTML(base + canonico) + '"><meta property="og:locale" content="es_ES">' + (previa ? '' : metasCompartir(compartir, social || titulo, actual)) +
     '<link rel="icon" href="/favicon.ico" sizes="32x32"><link rel="icon" href="/marca/favicon.svg" type="image/svg+xml">' +
     '<script>try{if(localStorage.getItem("acros_tema")==="oscuro")document.documentElement.dataset.tema="oscuro"}catch(e){}</script>' +
-    '<link rel="stylesheet" href="/acros_marca.css?v=20261008"><style>' + ART_CSS + '</style>' +
+    '<link rel="stylesheet" href="/acros_marca.css?v=20261008"><style>' + ART_CSS + BOLETIN_CSS + '</style>' +
     (jsonld || []).map(j => '<script type="application/ld+json">' + JSON.stringify(j).replace(/</g, '\\u003c') + '</script>').join('') +
     // 03/12 (nota de Acros 8): el tema oscuro y los colores que se eligen en el panel (Escaparate → Apariencia)
     '<script src="/acros_config.js"></script><script src="/acros_apariencia.js?v=20261124a" charset="utf-8"></script>' +
+    (editar ? '<script src="/acros_web.js?v=20261206"></script>' : '') +   // 06/12: en «Editar la web», el editor
     '</head><body>' + cabecera +
     '<main class="ar-main">' + cuerpo + '</main>' + pie +
     '<script>(function(){var b=document.getElementById("alternar-tema");if(b)b.addEventListener("click",function(){var h=document.documentElement,o=h.dataset.tema==="oscuro";if(o)delete h.dataset.tema;else h.dataset.tema="oscuro";try{localStorage.setItem("acros_tema",o?"claro":"oscuro")}catch(e){}});})();</script>' +
@@ -11069,21 +11408,23 @@ function htmlCuerpo(d, recs) {
   }
   return h.join('');
 }
-function htmlVideo(d) {
+function htmlVideo(d, D = twCache) {
   if (!d.video) return '';
   const nombre = 'Vídeo: ' + d.titulo;
   return '<div class="ar-video"><button type="button" data-yt="' + d.video + '" aria-label="Ver el vídeo: ' + ESC_HTML(d.titulo) + '" style="background-image:url(https://i.ytimg.com/vi/' + d.video + '/hqdefault.jpg)"><span><svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" fill="#fff"></path></svg></span></button></div>' +
-    '<p style="font-size:14px;margin:0">¿Prefieres verlo en YouTube? <a href="https://www.youtube.com/watch?v=' + d.video + '" rel="noopener" target="_blank">' + ESC_HTML(nombre) + '</a></p>' +
-    (d.transcripcion ? '<details class="ar-transc"><summary>Leer la transcripción del vídeo</summary><p style="white-space:pre-line;margin:0 0 14px">' + ESC_HTML(d.transcripcion) + '</p></details>' : '');
+    '<p style="font-size:14px;margin:0">' + twEl(D, 'span', '', 'blog.guia.youtube', '¿Prefieres verlo en YouTube?') + ' <a href="https://www.youtube.com/watch?v=' + d.video + '" rel="noopener" target="_blank">' + ESC_HTML(nombre) + '</a></p>' +
+    (d.transcripcion ? '<details class="ar-transc"><summary>' + twEl(D, 'span', '', 'blog.guia.transcripcion', 'Leer la transcripción del vídeo') + '</summary><p style="white-space:pre-line;margin:0 0 14px">' + ESC_HTML(d.transcripcion) + '</p></details>' : '');
 }
-function htmlColumna(d, recs, enlaces) {
-  const h2s = d.cuerpo.filter(b => b.t === 'h2' && b.texto);
+function htmlColumna(d, recs, enlaces, tipo, D = twCache) {
+  const h2s = d.cuerpo.filter(b => b.t === 'h2' && b.texto), E = (et, at, k, df) => twEl(D, et, at, k, df);
+  // 06/12: en las guías el índice dice «En esta guía» (antes «En este artículo»); los dos, editables
+  const [kInd, tInd] = tipo === 'guia' ? ['blog.guia.indice', 'En esta guía'] : ['blog.articulo.indice', 'En este artículo'];
   return (d.columna || []).map(c => {
-    if (c.tipo === 'indice') return h2s.length ? '<nav class="ar-indice" aria-label="En este artículo"><strong style="color:var(--titular)">En este artículo</strong>' + h2s.map(x => '<a href="#' + artAncla(x.texto) + '">' + ESC_HTML(x.texto) + '</a>').join('') + '</nav>' : '';
+    if (c.tipo === 'indice') return h2s.length ? '<nav class="ar-indice" aria-label="' + ESC_HTML(twPlano(twTexto(D, kInd, tInd))) + '">' + E('strong', 'style="color:var(--titular)"', kInd, tInd) + h2s.map(x => '<a href="#' + artAncla(x.texto) + '">' + ESC_HTML(x.texto) + '</a>').join('') + '</nav>' : '';
     if (c.tipo === 'recuadro') return htmlRecuadro(recs[c.id], 'cuadrado');
     const e = enlaces.find(x => x.tipo === c.tipo && x.slug === c.slug);
     if (!e) return '';
-    return '<aside class="ar-rec cuadrado"><div class="txt"><strong>' + (c.tipo === 'guia' ? 'Guía paso a paso' : 'Te puede interesar') + '</strong><span>' + ESC_HTML(e.d.titulo) + '</span></div><a class="ar-btn" href="' + ART_RUTA[c.tipo] + '/' + e.slug + '">' + (c.tipo === 'guia' ? 'Ver la guía' : 'Leer el artículo') + '</a></aside>';
+    return '<aside class="ar-rec cuadrado"><div class="txt">' + (c.tipo === 'guia' ? E('strong', '', 'blog.col.guia', 'Guía paso a paso') : E('strong', '', 'blog.col.interesa', 'Te puede interesar')) + '<span>' + ESC_HTML(e.d.titulo) + '</span></div>' + (c.tipo === 'guia' ? E('a', 'class="ar-btn" href="' + ART_RUTA[c.tipo] + '/' + e.slug + '"', 'blog.col.ver_guia', 'Ver la guía') : E('a', 'class="ar-btn" href="' + ART_RUTA[c.tipo] + '/' + e.slug + '"', 'blog.articulos.leer', 'Leer el artículo')) + '</aside>';
   }).join('');
 }
 function jsonLdArticulo(tipo, slug, d, autor, fechas) {
@@ -11107,44 +11448,47 @@ function jsonLdArticulo(tipo, slug, d, autor, fechas) {
   if (tipo === 'guia' && d.video) j.push({ '@context': 'https://schema.org', '@type': 'VideoObject', name: d.titulo, description: d.descripcion || d.entradilla || d.titulo, thumbnailUrl: 'https://i.ytimg.com/vi/' + d.video + '/hqdefault.jpg', uploadDate: artIso(fechas.publicado || new Date()), embedUrl: 'https://www.youtube.com/embed/' + d.video, contentUrl: 'https://www.youtube.com/watch?v=' + d.video, transcript: d.transcripcion || undefined, inLanguage: 'es-ES' });
   return j;
 }
-async function htmlPaginaArticulo(tipo, slug, d, autor, fechas, previa) {
+async function htmlPaginaArticulo(tipo, slug, d, autor, fechas, previa, editar) {
+  // 06/12 (Bernardo): los textos fijos de la página (los mismos en todos los artículos) se cambian en «Editar la web»
+  const D = twDe({ editar: editar ? '1' : '' }), E = (et, at, k, df) => twEl(D, et, at, k, df);
   const recs = await recuadrosPorId();
   const enlaces = await enlacesPublicados(null);
-  const pills = (d.plantilla === 'discusion' ? '<span class="ar-pill opinion">Opinión</span>' : '') + d.publico.map(p => '<span class="ar-pill">' + ESC_HTML(p) + '</span>').join('') + (d.tema ? '<span class="ar-pill tema">' + ESC_HTML(d.tema) + '</span>' : '') + (tipo === 'guia' && d.exchange ? '<span class="ar-pill tema">' + ESC_HTML(d.exchange) + '</span>' : '');
+  const pills = (d.plantilla === 'discusion' ? E('span', 'class="ar-pill opinion"', 'blog.etiqueta.opinion', 'Opinión') : '') + d.publico.map(p => '<span class="ar-pill">' + ESC_HTML(p) + '</span>').join('') + (d.tema ? '<span class="ar-pill tema">' + ESC_HTML(d.tema) + '</span>' : '') + (tipo === 'guia' && d.exchange ? '<span class="ar-pill tema">' + ESC_HTML(d.exchange) + '</span>' : '');
   // 03/12 (Bernardo, por Acros 12): sin foto o sin persona, el logo de Acros; nunca un círculo vacío
   const foto = autor && autor.foto ? '<img src="/api/web/imagen/' + ESC_HTML(autor.foto) + '" alt="">' : '<span class="sin con-logo" aria-hidden="true">' + ART_LOGO + '</span>';
-  const fechaTxt = fechas.publicado ? 'Publicado el ' + artFecha(fechas.publicado) + (fechas.actualizado && artFecha(fechas.actualizado) !== artFecha(fechas.publicado) ? '. Actualizado el ' + artFecha(fechas.actualizado) : '') : 'Vista previa, sin publicar';
+  const fechaTxt = fechas.publicado ? E('span', '', 'blog.articulo.publicado', 'Publicado el') + ' ' + artFecha(fechas.publicado) + (fechas.actualizado && artFecha(fechas.actualizado) !== artFecha(fechas.publicado) ? '. ' + E('span', '', 'blog.etiqueta.actualizado', 'Actualizado el') + ' ' + artFecha(fechas.actualizado) : '') : 'Vista previa, sin publicar';
   const logo = tipo === 'guia' ? await logoDeExchange(d.exchange) : null;
-  const cab = '<nav class="ar-ruta" aria-label="Ruta"><a href="' + ART_RUTA[tipo] + '">' + (tipo === 'guia' ? 'Guías por exchange' : 'Artículos') + '</a> <span aria-hidden="true">›</span> ' + ESC_HTML(d.titulo) + '</nav>' +
+  const cab = '<nav class="ar-ruta" aria-label="Ruta"><a href="' + ART_RUTA[tipo] + '">' + (tipo === 'guia' ? E('span', '', 'blog.ruta.guias', 'Guías por exchange') : E('span', '', 'blog.ruta.articulos', 'Artículos')) + '</a> <span aria-hidden="true">›</span> ' + ESC_HTML(d.titulo) + '</nav>' +
     '<header style="max-width:820px"><div style="display:flex;align-items:center;gap:12px">' + imgLogo(logo, 48) + '<div class="ar-pills">' + pills + '</div></div><h1 class="ar-h1">' + ESC_HTML(d.titulo || 'Sin título') + '</h1>' + (d.entradilla ? '<p class="ar-entr">' + ESC_HTML(d.entradilla) + '</p>' : '') +
     '<div class="ar-autor">' + foto + '<span>' + (autor ? '<strong style="color:var(--titular)">' + ESC_HTML(autor.nombre) + '</strong>, ' + ESC_HTML(autor.puesto) + '<br>' : '<strong style="color:var(--titular)">Acros</strong><br>') + fechaTxt + '</span></div></header>';
-  const resumen = d.resumen.length ? '<section class="ar-resumen" aria-labelledby="en-pocas"><h2 id="en-pocas">En pocas palabras</h2><ul>' + d.resumen.map(x => '<li>' + artInline(x) + '</li>').join('') + '</ul></section>' : '';
+  const resumen = d.resumen.length ? '<section class="ar-resumen" aria-labelledby="en-pocas">' + E('h2', 'id="en-pocas"', 'blog.articulo.en_pocas', 'En pocas palabras') + '<ul>' + d.resumen.map(x => '<li>' + artInline(x) + '</li>').join('') + '</ul></section>' : '';
   // 04/12 (Bernardo, opción C): la portada va justo después de la firma, antes de «En pocas palabras»
   const portada = d.portada ? '<figure><img src="/articulos/img/' + d.portada + '" alt="' + ESC_HTML(d.portada_alt) + '"></figure>' : '';
   const ficha = autor ? '<section class="ar-ficha">' + foto.replace('<img ', '<img style="width:64px;height:64px;border-radius:50%;object-fit:cover" ') + '<div style="display:flex;flex-direction:column;gap:4px"><strong style="color:var(--titular)">' + ESC_HTML(autor.nombre) + '</strong><span style="font-size:14px">' + ESC_HTML(autor.puesto) + '</span>' + (autor.bio ? '<p style="margin:0;font-size:15px">' + ESC_HTML(autor.bio) + '</p>' : '') + '</div></section>' : '<section class="ar-ficha">' + foto + '<div style="display:flex;flex-direction:column;gap:4px"><strong style="color:var(--titular)">Acros</strong><p style="margin:0;font-size:15px">' + ESC_HTML(await descAcros()) + '</p></div></section>';   // 03/12: firma la casa sin persona: ficha de Acros, con su logo
   const otros = enlaces.filter(e => e.tipo === tipo && e.slug !== slug).slice(0, 3);
-  const sigue = otros.length ? '<section class="ar-sigue"><h2 style="margin:0 0 8px;font-size:17px;color:var(--titular)">Sigue leyendo</h2><div>' + otros.map(e => '<a href="' + ART_RUTA[e.tipo] + '/' + e.slug + '">' + ESC_HTML(e.d.titulo) + '</a>').join('') + '</div></section>' : '';
-  const franja = '<section class="ar-franja"><span>¿Cuánto pagarías tú si el año acabara hoy?</span><span style="display:flex;flex-wrap:wrap;gap:8px"><a class="ar-btn claro" href="/simulador' + (tipo === 'guia' && d.exchange ? '?exchange=' + encodeURIComponent(d.exchange) : '') + '">Probar SimulAcros</a><a class="ar-btn nar" href="/empieza-aqui">Hablar con un asesor</a></span></section>';
-  const columna = htmlColumna(d, recs, enlaces);
-  const coms = previa ? '' : htmlComentarios(tipo, slug, fechas.comentarios || [], fechas.aviso);
-  const cuerpo = cab + '<div class="ar-dos"><article class="ar-cuerpo">' + portada + resumen + (tipo === 'guia' ? htmlVideo(d) : '') + htmlCuerpo(d, recs) + ficha + coms + '</article>' + (columna ? '<div class="ar-col">' + columna + '</div>' : '') + '</div>' + sigue + franja;
+  const sigue = otros.length ? '<section class="ar-sigue">' + E('h2', 'style="margin:0 0 8px;font-size:17px;color:var(--titular)"', 'blog.articulo.sigue', 'Sigue leyendo') + '<div>' + otros.map(e => '<a href="' + ART_RUTA[e.tipo] + '/' + e.slug + '">' + ESC_HTML(e.d.titulo) + '</a>').join('') + '</div></section>' : '';
+  const franja = '<section class="ar-franja">' + E('span', '', 'blog.articulos.franja', '¿Cuánto pagarías tú si el año acabara hoy?') + '<span style="display:flex;flex-wrap:wrap;gap:8px">' + E('a', 'class="ar-btn claro" href="/simulador' + (tipo === 'guia' && d.exchange ? '?exchange=' + encodeURIComponent(d.exchange) : '') + '"', 'blog.boton.simulador', 'Probar SimulAcros') + E('a', 'class="ar-btn nar" href="/empieza-aqui"', 'blog.boton.asesor', 'Hablar con un asesor') + '</span></section>';
+  const columna = htmlColumna(d, recs, enlaces, tipo, D);
+  const coms = previa ? '' : htmlComentarios(tipo, slug, fechas.comentarios || [], fechas.aviso, D);
+  const cuerpo = cab + '<div class="ar-dos"><article class="ar-cuerpo">' + portada + resumen + (tipo === 'guia' ? htmlVideo(d, D) : '') + htmlCuerpo(d, recs) + ficha + coms + '</article>' + (columna ? '<div class="ar-col">' + columna + '</div>' : '') + '</div>' + sigue + franja;
   const ruta = ART_RUTA[tipo] + '/' + slug;
-  return marco({ compartir: fechas.id ? await imagenCompartir('articulo:' + fechas.id) : null, titulo: d.titulo + ' | Acros', descripcion: d.descripcion || d.entradilla, canonico: ruta, cuerpo, jsonld: previa ? [] : jsonLdArticulo(tipo, slug, d, autor, fechas), md: previa ? null : ruta + '.md', actual: tipo, previa });
+  return marco({ compartir: fechas.id ? await imagenCompartir('articulo:' + fechas.id) : null, titulo: d.titulo + ' | Acros', social: d.titulo, descripcion: d.descripcion || d.entradilla, canonico: ruta, cuerpo, jsonld: previa ? [] : jsonLdArticulo(tipo, slug, d, autor, fechas), md: previa ? null : ruta + '.md', actual: tipo, previa, editar });
 }
 // 19/11 (Vikn): comentarios al final del artículo. Sin «0 comentarios»: la lista y su título solo salen si hay alguno;
 // debajo, siempre, «Escribe un comentario» discreto. Funciona sin programación en la página (formulario normal).
 const artParrafos = t => String(t || '').split(/\n\s*\n|\n/).map(x => x.trim()).filter(Boolean).map(x => '<p>' + ESC_HTML(x) + '</p>').join('');
-function htmlComentarios(tipo, slug, coms, aviso) {
+function htmlComentarios(tipo, slug, coms, aviso, D = twCache) {
+  const E = (et, at, k, df) => twEl(D, et, at, k, df);   // 06/12: textos editables en el panel
   const lista = coms.length ? '<h2 class="ar-coms-t">' + coms.length + (coms.length === 1 ? ' comentario' : ' comentarios') + '</h2><ol>' + coms.map(c => '<li class="ar-com"><p class="ar-com-quien"><strong>' + ESC_HTML(c.nombre) + '</strong>, ' + artFecha(c.creado_en) + '</p>' + artParrafos(c.texto) +
     (c.respuesta ? '<div class="ar-com-resp"><p class="ar-com-quien"><strong>' + ESC_HTML(c.respondio || 'Acros') + '</strong>' + (c.respondio ? ', de Acros' : '') + '</p>' + artParrafos(c.respuesta) + '</div>' : '') + '</li>').join('') + '</ol>' : '';
-  const nota = aviso === 'gracias' ? '<p class="ar-com-ok" role="status">Gracias. Lo publicaremos en cuanto lo revisemos.</p>' : aviso === 'error' ? '<p class="ar-com-ok" role="alert">No se ha podido enviar. Escribe tu nombre y el comentario, y vuelve a probar.</p>' : '';
+  const nota = aviso === 'gracias' ? E('p', 'class="ar-com-ok" role="status"', 'blog.com.gracias', 'Gracias. Lo publicaremos en cuanto lo revisemos.') : aviso === 'error' ? E('p', 'class="ar-com-ok" role="alert"', 'blog.com.error', 'No se ha podido enviar. Escribe tu nombre y el comentario, y vuelve a probar.') : '';
   return '<section class="ar-coms" id="comentarios" aria-label="Comentarios">' + lista + nota +
-    '<details class="ar-comentar" id="comentar"' + (aviso === 'error' ? ' open' : '') + '><summary>Escribe un comentario</summary><form method="post" action="' + ART_RUTA[tipo] + '/' + slug + '/comentarios">' +
-    '<label>Nombre<input name="nombre" required maxlength="60" autocomplete="name"></label>' +
-    '<label>Comentario<textarea name="texto" required maxlength="2000" rows="5"></textarea></label>' +
+    '<details class="ar-comentar" id="comentar"' + (aviso === 'error' ? ' open' : '') + '><summary>' + E('span', '', 'blog.com.escribe', 'Escribe un comentario') + '</summary><form method="post" action="' + ART_RUTA[tipo] + '/' + slug + '/comentarios">' +
+    '<label>' + E('span', '', 'blog.com.nombre', 'Nombre') + '<input name="nombre" required maxlength="60" autocomplete="name"></label>' +
+    '<label>' + E('span', '', 'blog.com.comentario', 'Comentario') + '<textarea name="texto" required maxlength="2000" rows="5"></textarea></label>' +
     '<label class="ar-oculto" aria-hidden="true">No rellenar<input name="web" tabindex="-1" autocomplete="off"></label>' +
-    '<p class="ar-com-nota">Lo leemos antes de publicarlo. Sale con el nombre que pongas: no escribas datos de tu declaración.</p>' +
-    '<button type="submit" class="ar-btn">Enviar</button></form></details></section>';
+    E('p', 'class="ar-com-nota"', 'blog.com.nota', 'Lo leemos antes de publicarlo. Sale con el nombre que pongas: no escribas datos de tu declaración.') +
+    '<button type="submit" class="ar-btn">' + E('span', '', 'blog.com.enviar', 'Enviar') + '</button></form></details></section>';
 }
 async function comentariosPublicos(articuloId) {
   const [f] = await pool.execute("SELECT c.nombre, c.texto, c.respuesta, c.creado_en, COALESCE(p.nombre, a.nombre) respondio FROM articulos_comentarios c LEFT JOIN asesores a ON a.id = c.respuesta_asesor_id LEFT JOIN personas p ON p.asesor_id = a.id AND p.activa = 1 WHERE c.articulo_id = ? AND c.estado = 'publicado' ORDER BY c.creado_en", [articuloId]);
@@ -11176,48 +11520,112 @@ function mdArticulo(tipo, slug, d, autor, fechas) {
   L.push('---', 'Acros, asesoría fiscal especializada en criptomonedas, con economista colegiado en el Colegio de Economistas de Madrid | ' + artUrlBase() + ' | Simulador gratuito: ' + artUrlBase() + '/simulador');
   return L.join('\n');
 }
+// 06/12 (Bernardo): los textos fijos del blog se cambian en el panel («Web pública» → «Editar la web») y las partes de
+// cada página son bloques que se pueden subir, bajar u ocultar (por ejemplo, «Guías por exchange» en «Artículos»).
+const blogBotones = D => '<span style="display:flex;flex-wrap:wrap;gap:8px">' + twEl(D, 'a', 'class="ar-btn claro" href="/simulador"', 'blog.boton.simulador', 'Probar SimulAcros') + twEl(D, 'a', 'class="ar-btn nar" href="/empieza-aqui"', 'blog.boton.asesor', 'Hablar con un asesor') + '</span>';
+const blogPills = (D, e, primera) => '<div class="ar-pills">' + (primera || '') + (e.d.plantilla === 'discusion' ? twEl(D, 'span', 'class="ar-pill opinion"', 'blog.etiqueta.opinion', 'Opinión') : '') +
+  (e.d.publico || []).map(p => '<span class="ar-pill">' + ESC_HTML(p) + '</span>').join('') + (e.d.tema ? '<span class="ar-pill tema">' + ESC_HTML(e.d.tema) + '</span>' : '') + '</div>';
+const blogTarjeta = (D, e, base) => '<article class="ar-tarj">' + blogPills(D, e) + '<h2><a href="' + base + '/' + e.slug + '">' + ESC_HTML(e.d.titulo) + '</a></h2>' + (e.d.entradilla ? '<p>' + ESC_HTML(e.d.entradilla) + '</p>' : '') +
+  '<small>' + (e.actualizado ? twEl(D, 'span', '', 'blog.etiqueta.actualizado', 'Actualizado el') + ' ' + artFecha(e.actualizado) : '') + '</small></article>';
+const blogFilaGuias = (l, logos, tam) => '<div class="fila">' + l.map(g => '<a class="g" href="/guias/' + g.slug + '">' + (imgLogo(logos[g.slug], tam) || '') + '<span>' + ESC_HTML(g.d.exchange || g.d.titulo) + '</span></a>').join('') + '</div>';
 async function htmlIndice(tipo, q) {
+  const D = twDe(q), editar = q.editar === '1', E = (et, at, k, d) => twEl(D, et, at, k, d);
   const todos = await enlacesPublicados(tipo);
   const publico = ART_PUBLICOS.includes(q.publico) ? q.publico : '';
   const temasA = await temasArticulos();
   const tema = temasA.includes(q.tema) ? q.tema : '';
   const lista = todos.filter(e => (!publico || (e.d.publico || []).includes(publico)) && (!tema || e.d.tema === tema));
   const base = ART_RUTA[tipo];
-  const esGuia = tipo === 'guia';
-  const filtro = (k, v, t) => '<a href="' + base + (v ? '?' + k + '=' + encodeURIComponent(v) : '') + '"' + ((k === 'publico' ? publico : tema) === v ? ' aria-current="page"' : '') + '>' + t + '</a>';
-  const filtros = esGuia ? '' : '<nav class="ar-filtros" aria-label="Para quién">' + filtro('publico', '', 'Todos') + ART_PUBLICOS.map(p => filtro('publico', p, p)).join('') + '</nav>' +
-    '<nav class="ar-filtros temas" aria-label="Temas">' + temasA.map(t => '<a href="' + base + '?tema=' + encodeURIComponent(t) + '"' + (tema === t ? ' aria-current="page"' : '') + '>' + ESC_HTML(t) + '</a>').join('') + '</nav>';
+  const esGuia = tipo === 'guia', P = esGuia ? 'blog.guias.' : 'blog.articulos.';
   const guiasPub = esGuia ? lista : await enlacesPublicados('guia');
   const logos = {}; for (const g of guiasPub) logos[g.slug] = await logoDeExchange(g.d.exchange);
-  const barraGuias = guiasPub.length ? '<section class="ar-guias" aria-labelledby="t-guias"><div style="display:flex;flex-wrap:wrap;gap:8px;align-items:baseline;justify-content:space-between"><h2 id="t-guias" style="margin:0;font-size:20px;color:var(--titular)">Guías por exchange</h2><span style="font-size:14px">Qué archivo descargar y dónde está</span></div><div class="fila">' +
-    guiasPub.map(g => '<a class="g" href="/guias/' + g.slug + '">' + (imgLogo(logos[g.slug], 48) || '') + '<span>' + ESC_HTML(g.d.exchange || g.d.titulo) + '</span></a>').join('') + '</div></section>' : '';
+  const titulo = twTexto(D, P + 'titulo', esGuia ? 'Guías por exchange: qué archivo descargar para tu renta' : 'Fiscalidad de las criptomonedas, explicada por asesores');
+  const entr = twTexto(D, P + 'entradilla', esGuia ? 'Paso a paso, con vídeo, para descargar el historial correcto de cada exchange y declarar tus criptomonedas en España.' : 'Lo que necesitas saber para declarar tus criptomonedas en España, escrito y revisado por el equipo de Acros.');
+  const cabecera = E('span', 'style="font-size:16px;font-weight:600;color:var(--tinta)"', P + 'antetitulo', esGuia ? 'Guías por exchange' : 'Artículos') +
+    '<h1 class="ar-h1" data-texto="' + P + 'titulo">' + titulo + '</h1><p class="ar-entr" data-texto="' + P + 'entradilla">' + entr + '</p>';
+  const tituloPlano = twPlano(titulo), entrPlana = twPlano(entr);
   if (esGuia) {
-    const cuerpoG = '<span style="font-size:16px;font-weight:600;color:var(--tinta)">Guías por exchange</span><h1 class="ar-h1">Guías por exchange: qué archivo descargar para tu renta</h1><p class="ar-entr">Paso a paso, con vídeo, para descargar el historial correcto de cada exchange y declarar tus criptomonedas en España.</p>' +
-      (lista.length ? '<div class="ar-guias" style="margin-top:8px"><div class="fila">' + lista.map(g => '<a class="g" href="/guias/' + g.slug + '">' + (imgLogo(logos[g.slug], 56) || '') + '<span>' + ESC_HTML(g.d.exchange || g.d.titulo) + '</span></a>').join('') + '</div></div>' : '<p>Muy pronto publicaremos aquí las primeras guías.</p>') +
-      '<section class="ar-franja"><span>¿Ya tienes tus archivos?</span><span style="display:flex;flex-wrap:wrap;gap:8px"><a class="ar-btn claro" href="/simulador">Probar SimulAcros</a><a class="ar-btn nar" href="/empieza-aqui">Hablar con un asesor</a></span></section>';
-    const jsonldG = [{ '@context': 'https://schema.org', '@type': 'CollectionPage', name: 'Guías por exchange', url: artUrlBase() + base, inLanguage: 'es-ES', hasPart: lista.slice(0, 50).map(e => ({ '@type': 'Article', headline: e.d.titulo, url: artUrlBase() + base + '/' + e.slug })) }];
-    return marco({ compartir: null, titulo: 'Guías por exchange: qué archivo descargar para tu renta | Acros', descripcion: 'Paso a paso, con vídeo, para descargar el historial correcto de cada exchange y declarar tus criptomonedas en España.', canonico: base, cuerpo: cuerpoG, jsonld: jsonldG, actual: tipo });
+    const cuerpoG = cabecera + twBloques(D, 'blog.guias', [
+      ['rejilla', 'Las guías', lista.length ? '<div class="ar-guias" style="margin-top:8px">' + blogFilaGuias(lista, logos, 56) + '</div>' : E('p', '', 'blog.guias.vacio', 'Muy pronto publicaremos aquí las primeras guías.')],
+      ['franja', 'Franja del final (SimulAcros y asesor)', '<section class="ar-franja">' + E('span', '', 'blog.guias.franja', '¿Ya tienes tus archivos?') + blogBotones(D) + '</section>'],
+    ], editar);
+    const jsonldG = [{ '@context': 'https://schema.org', '@type': 'CollectionPage', name: tituloPlano, url: artUrlBase() + base, inLanguage: 'es-ES', hasPart: lista.slice(0, 50).map(e => ({ '@type': 'Article', headline: e.d.titulo, url: artUrlBase() + base + '/' + e.slug })) }];
+    return marco({ compartir: null, titulo: tituloPlano + ' | Acros', descripcion: entrPlana, canonico: base, cuerpo: cuerpoG, jsonld: jsonldG, actual: tipo, editar });
   }
+  const filtro = (k, v, html, clave) => '<a href="' + base + (v ? '?' + k + '=' + encodeURIComponent(v) : '') + '"' + (clave ? ' data-texto="' + clave + '"' : '') + ((k === 'publico' ? publico : tema) === v ? ' aria-current="page"' : '') + '>' + html + '</a>';
+  const filtros = '<nav class="ar-filtros" aria-label="Para quién">' + filtro('publico', '', twTexto(D, 'blog.articulos.todos', 'Todos'), 'blog.articulos.todos') + ART_PUBLICOS.map(p => filtro('publico', p, ESC_HTML(p))).join('') + '</nav>' +
+    '<nav class="ar-filtros temas" aria-label="Temas">' + temasA.map(t => '<a href="' + base + '?tema=' + encodeURIComponent(t) + '"' + (tema === t ? ' aria-current="page"' : '') + '>' + ESC_HTML(t) + '</a>').join('') + '</nav>';
   const destacado = !publico && !tema && lista.length ? lista[0] : null;
   const resto = destacado ? lista.slice(1) : lista;
-  const htmlDestacado = destacado ? '<article class="ar-destacado"><div class="ar-pills"><span class="ar-pill dest">Destacado</span>' + (destacado.d.plantilla === 'discusion' ? '<span class="ar-pill opinion">Opinión</span>' : '') + (destacado.d.publico || []).map(p => '<span class="ar-pill">' + ESC_HTML(p) + '</span>').join('') + (destacado.d.tema ? '<span class="ar-pill tema">' + ESC_HTML(destacado.d.tema) + '</span>' : '') + '</div><h2><a href="' + base + '/' + destacado.slug + '">' + ESC_HTML(destacado.d.titulo) + '</a></h2>' + (destacado.d.entradilla ? '<p style="margin:0">' + ESC_HTML(destacado.d.entradilla) + '</p>' : '') + '<a class="ar-leer" href="' + base + '/' + destacado.slug + '">Leer el artículo</a></article>' : '';
-  const tarjetas = resto.map(e => '<article class="ar-tarj"><div class="ar-pills">' + (e.d.plantilla === 'discusion' ? '<span class="ar-pill opinion">Opinión</span>' : '') + (e.d.publico || []).map(p => '<span class="ar-pill">' + ESC_HTML(p) + '</span>').join('') + (e.d.tema ? '<span class="ar-pill tema">' + ESC_HTML(e.d.tema) + '</span>' : '') + (esGuia && e.d.exchange ? '<span class="ar-pill tema">' + ESC_HTML(e.d.exchange) + '</span>' : '') + '</div>' +
-    '<h2><a href="' + base + '/' + e.slug + '">' + ESC_HTML(e.d.titulo) + '</a></h2>' + (e.d.entradilla ? '<p>' + ESC_HTML(e.d.entradilla) + '</p>' : '') + '<small>' + (e.actualizado ? 'Actualizado el ' + artFecha(e.actualizado) : '') + '</small></article>').join('');
-  const titulo = esGuia ? 'Guías por exchange: qué archivo descargar para tu renta' : 'Fiscalidad de las criptomonedas, explicada por asesores';
-  const entr = esGuia ? 'Paso a paso, con vídeo, para descargar el historial correcto de cada exchange y declarar tus criptomonedas en España.' : 'Lo que necesitas saber para declarar tus criptomonedas en España, escrito y revisado por el equipo de Acros.';
-  const cuerpo = '<span style="font-size:16px;font-weight:600;color:var(--tinta)">' + (esGuia ? 'Guías por exchange' : 'Artículos') + '</span><h1 class="ar-h1">' + titulo + '</h1><p class="ar-entr">' + entr + '</p>' + filtros +
-    htmlDestacado + barraGuias +
-    (tarjetas ? '<div class="ar-rejilla">' + tarjetas + '</div>' : (destacado ? '' : '<p>' + (todos.length ? 'No hay nada con ese filtro todavía.' : 'Muy pronto publicaremos aquí los primeros artículos.') + '</p>')) +
-    '<section class="ar-franja"><span>¿Cuánto pagarías tú si el año acabara hoy?</span><span style="display:flex;flex-wrap:wrap;gap:8px"><a class="ar-btn claro" href="/simulador">Probar SimulAcros</a><a class="ar-btn nar" href="/empieza-aqui">Hablar con un asesor</a></span></section>';
-  const jsonld = [{ '@context': 'https://schema.org', '@type': 'CollectionPage', name: titulo, url: artUrlBase() + base, inLanguage: 'es-ES', hasPart: lista.slice(0, 50).map(e => ({ '@type': 'Article', headline: e.d.titulo, url: artUrlBase() + base + '/' + e.slug })) }];
-  return marco({ compartir: null, titulo: titulo + ' | Acros', descripcion: entr, canonico: base + (publico || tema ? '?' + (publico ? 'publico=' + encodeURIComponent(publico) : 'tema=' + encodeURIComponent(tema)) : ''), cuerpo, jsonld, actual: tipo });
+  const htmlDestacado = destacado ? '<article class="ar-destacado">' + blogPills(D, destacado, E('span', 'class="ar-pill dest"', 'blog.etiqueta.destacado', 'Destacado')) + '<h2><a href="' + base + '/' + destacado.slug + '">' + ESC_HTML(destacado.d.titulo) + '</a></h2>' +
+    (destacado.d.entradilla ? '<p style="margin:0">' + ESC_HTML(destacado.d.entradilla) + '</p>' : '') + E('a', 'class="ar-leer" href="' + base + '/' + destacado.slug + '"', 'blog.articulos.leer', 'Leer el artículo') + '</article>' : '';
+  const htmlGuias = guiasPub.length ? '<section class="ar-guias" aria-labelledby="t-guias"><div style="display:flex;flex-wrap:wrap;gap:8px;align-items:baseline;justify-content:space-between">' +
+    E('h2', 'id="t-guias" style="margin:0;font-size:20px;color:var(--titular)"', 'blog.articulos.guias_titulo', 'Guías por exchange') + E('span', 'style="font-size:14px"', 'blog.articulos.guias_sub', 'Qué archivo descargar y dónde está') + '</div>' + blogFilaGuias(guiasPub, logos, 48) + '</section>' : '';
+  const htmlLista = resto.length ? '<div class="ar-rejilla">' + resto.map(e => blogTarjeta(D, e, base)).join('') + '</div>'
+    : destacado ? '' : todos.length ? E('p', '', 'blog.articulos.vacio_filtro', 'No hay nada con ese filtro todavía.') : E('p', '', 'blog.articulos.vacio', 'Muy pronto publicaremos aquí los primeros artículos.');
+  const cuerpo = cabecera + twBloques(D, 'blog.articulos', [
+    ['filtros', 'Filtros (para quién y temas)', filtros],
+    ['destacado', 'Artículo destacado', htmlDestacado],
+    ['guias', 'Guías por exchange', htmlGuias],
+    ['lista', 'Lista de artículos', htmlLista],
+    ['franja', 'Franja del final (SimulAcros y asesor)', '<section class="ar-franja">' + E('span', '', 'blog.articulos.franja', '¿Cuánto pagarías tú si el año acabara hoy?') + blogBotones(D) + '</section>'],
+  ], editar);
+  const jsonld = [{ '@context': 'https://schema.org', '@type': 'CollectionPage', name: tituloPlano, url: artUrlBase() + base, inLanguage: 'es-ES', hasPart: lista.slice(0, 50).map(e => ({ '@type': 'Article', headline: e.d.titulo, url: artUrlBase() + base + '/' + e.slug })) }];
+  return marco({ compartir: null, titulo: tituloPlano + ' | Acros', descripcion: entrPlana, canonico: base + (publico || tema ? '?' + (publico ? 'publico=' + encodeURIComponent(publico) : 'tema=' + encodeURIComponent(tema)) : ''), cuerpo, jsonld, actual: tipo, editar });
 }
-const htmlNoEncontrado = tipo => marco({ titulo: 'No encontrado | Acros', descripcion: '', canonico: ART_RUTA[tipo], cuerpo: '<h1 class="ar-h1">Esta página no existe</h1><p>Puede que se haya movido. <a href="' + ART_RUTA[tipo] + '">Ver todos ' + (tipo === 'guia' ? 'las guías' : 'los artículos') + '</a>.</p>', actual: tipo, previa: true });
+// 06/12 (Bernardo): portada del blog (acrosfi.es/blog): lo último de todo (artículos, guías y preguntas), como un periódico.
+// La muestra aprobada el 06/12; el boletín por correo era solo una idea y no está.
+async function htmlPortadaBlog(q) {
+  const D = twDe(q), editar = q.editar === '1', E = (et, at, k, d) => twEl(D, et, at, k, d);
+  const porFecha = (a, b) => new Date(b.publicado_en) - new Date(a.publicado_en);
+  const arts = (await enlacesPublicados('articulo')).sort(porFecha), guias = (await enlacesPublicados('guia')).sort(porFecha);
+  const [preg] = await pool.execute("SELECT slug, titulo, tema, publicado_en FROM preguntas WHERE estado = 'publicada' ORDER BY publicado_en DESC LIMIT 5");
+  const logos = {}; for (const g of guias.slice(0, 12)) logos[g.slug] = await logoDeExchange(g.d.exchange);
+  const titulo = twTexto(D, 'blog.portada.titulo', 'Fiscalidad de las criptomonedas, explicada por asesores');
+  const entr = twTexto(D, 'blog.portada.entradilla', 'Lo que necesitas saber para declarar tus criptomonedas en España, escrito y revisado por el equipo de Acros.');
+  const sub = (a, f) => ESC_HTML([a, artFecha(f)].filter(Boolean).join(', '));
+  const item = (tipoHtml, href, tit, s) => '<div class="bp-item">' + tipoHtml + '<a href="' + href + '">' + ESC_HTML(tit) + '</a><small>' + s + '</small></div>';
+  // Lo último: el artículo más reciente en grande y, al lado, la última guía, la última pregunta y el artículo anterior
+  const lead = arts[0];
+  let htmlUltimo = '', pregUsadas = 0;
+  if (lead) {
+    const [fa] = await pool.execute("SELECT autor_asesor_id FROM articulos WHERE tipo = 'articulo' AND slug = ?", [lead.slug]);
+    const autor = fa.length ? await autorPublico(await firmanteDe(lead.d, fa[0])) : null;
+    const lado = [
+      guias[0] ? item(E('span', 'class="bp-tipo"', 'blog.portada.tipo_guia', 'Guía'), '/guias/' + guias[0].slug, guias[0].d.titulo || guias[0].d.exchange, sub(guias[0].d.exchange, guias[0].publicado_en)) : '',
+      preg[0] ? item(E('span', 'class="bp-tipo"', 'blog.portada.tipo_pregunta', 'Pregunta'), '/preguntas/' + preg[0].slug, preg[0].titulo, sub(preg[0].tema, preg[0].publicado_en)) : '',
+      arts[1] ? item(E('span', 'class="bp-tipo"', 'blog.portada.tipo_articulo', 'Artículo'), '/articulos/' + arts[1].slug, arts[1].d.titulo, sub(arts[1].d.tema, arts[1].publicado_en)) : '',
+    ].join('');
+    pregUsadas = preg[0] ? 1 : 0;
+    htmlUltimo = '<section class="bp-ultimo"><article class="ar-destacado bp-lead">' + blogPills(D, lead, E('span', 'class="ar-pill dest"', 'blog.portada.lo_ultimo', 'Lo último')) +
+      '<h2><a href="/articulos/' + lead.slug + '">' + ESC_HTML(lead.d.titulo) + '</a></h2>' + (lead.d.entradilla ? '<p>' + ESC_HTML(lead.d.entradilla) + '</p>' : '') +
+      '<small>' + ESC_HTML([autor && autor.nombre, artFecha(lead.publicado_en)].filter(Boolean).join(', ')) + '</small></article>' + (lado ? '<div class="bp-lado">' + lado + '</div>' : '') + '</section>';
+  }
+  const cab = (kt, t, ke, h, e) => '<div class="bp-sec-cab">' + E('h2', '', kt, t) + E('a', 'href="' + h + '"', ke, e) + '</div>';
+  const pregResto = preg.slice(pregUsadas, pregUsadas + 4);
+  const htmlPreg = pregResto.length ? '<section class="bp-sec">' + cab('blog.portada.preguntas_titulo', 'Preguntas y respuestas', 'blog.portada.preguntas_enlace', '/preguntas', 'Ver todas las preguntas') +
+    '<ul class="bp-preg">' + pregResto.map(x => '<li><a href="/preguntas/' + x.slug + '">' + ESC_HTML(x.titulo) + '</a><small>' + (x.tema ? ESC_HTML(x.tema) + ', ' : '') + E('span', '', 'blog.portada.respondida', 'respondida el') + ' ' + artFecha(x.publicado_en) + '</small></li>').join('') + '</ul></section>' : '';
+  const htmlGuias = guias.length ? '<section class="bp-sec bp-guias ar-guias">' + cab('blog.portada.guias_titulo', 'Guías por exchange', 'blog.portada.guias_enlace', '/guias', 'Ver todas las guías') + blogFilaGuias(guias.slice(0, 12), logos, 48) + '</section>' : '';
+  const masArts = arts.slice(2, 8);
+  const htmlArts = masArts.length ? '<section class="bp-sec">' + cab('blog.portada.articulos_titulo', 'Más artículos', 'blog.portada.articulos_enlace', '/articulos', 'Ver todos los artículos') +
+    '<div class="ar-rejilla">' + masArts.map(e => blogTarjeta(D, e, '/articulos')).join('') + '</div></section>' : '';
+  const htmlBoletin = await htmlCajaBoletin(D, editar);   // 08/12: el boletín (solo si está encendido)
+  const nada = !htmlUltimo && !htmlPreg && !htmlGuias && !htmlArts;
+  const cuerpo = '<div class="bp"><header class="bp-cab"><h1 class="ar-h1" data-texto="blog.portada.titulo">' + titulo + '</h1><p class="ar-entr" data-texto="blog.portada.entradilla">' + entr + '</p></header>' +
+    (nada ? E('p', 'style="margin-top:24px"', 'blog.portada.vacio', 'Muy pronto publicaremos aquí los primeros artículos.') + htmlBoletin
+      : twBloques(D, 'blog.portada', [['ultimo', 'Lo último', htmlUltimo], ['preguntas', 'Preguntas y respuestas', htmlPreg], ['guias', 'Guías por exchange', htmlGuias], ['articulos', 'Más artículos', htmlArts], ['boletin', 'Lo nuevo, en tu correo', htmlBoletin]], editar)) + '</div>';
+  const base = artUrlBase();
+  const jsonld = [{ '@context': 'https://schema.org', '@type': 'CollectionPage', name: twPlano(titulo), description: twPlano(entr), url: base + '/blog', inLanguage: 'es-ES',
+    hasPart: arts.slice(0, 20).map(e => ({ '@type': 'Article', headline: e.d.titulo, url: base + '/articulos/' + e.slug })).concat(guias.slice(0, 20).map(e => ({ '@type': 'Article', headline: e.d.titulo, url: base + '/guias/' + e.slug })), preg.map(x => ({ '@type': 'QAPage', name: x.titulo, url: base + '/preguntas/' + x.slug }))) }];
+  return marco({ compartir: null, titulo: twPlano(titulo) + ' | Acros', descripcion: twPlano(entr), canonico: '/blog', cuerpo, jsonld, actual: 'portada', editar });
+}
+const htmlNoEncontrado = (tipo, editar) => { const D = twDe({ editar: editar ? '1' : '' }), E = (et, at, k, df) => twEl(D, et, at, k, df);   // 06/12: textos editables
+  return marco({ titulo: 'No encontrado | Acros', descripcion: '', canonico: ART_RUTA[tipo], cuerpo: E('h1', 'class="ar-h1"', 'blog.no.titulo', 'Esta página no existe') + '<p>' + E('span', '', 'blog.no.texto', 'Puede que se haya movido.') + ' ' + (tipo === 'guia' ? E('a', 'href="' + ART_RUTA[tipo] + '"', 'blog.no.ver_guias', 'Ver todas las guías') : E('a', 'href="' + ART_RUTA[tipo] + '"', 'blog.no.ver_articulos', 'Ver todos los artículos')) + '.</p>', actual: tipo, previa: true, editar }); };
 
 // ---------------- Rutas públicas (las sirve el Worker de Cloudflare en acrosfi.es)
-function enviarHtml(res, html, estado = 200) { res.status(estado).set({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300' }).send(html); }
+function enviarHtml(res, html, estado = 200) { res.status(estado).set({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': res.locals && res.locals.editarWeb ? 'no-store' : 'public, max-age=300' }).send(html); }
 // ---------------- 19/11: visitas de los rastreadores de IA (y de los buscadores, para comparar)
-// Se cuenta por día, rastreador y página; nada de la persona (ni IP ni nada). Se mira en el panel: Artículos y guías → «Visitas de las IA».
+// Se cuenta por día, rastreador y página; nada de la persona (ni IP ni nada). Se mira en el panel: Blog → «Visitas de las IA».
 // «momento»: una persona le ha preguntado a esa IA y la IA ha venido a leer la página para contestarle (lo más valioso);
 // «buscador»: la IA indexa para su buscador; «entrena»: recoge textos para entrenar modelos.
 const ART_BOTS = [
@@ -11235,7 +11643,7 @@ const ART_BOTS = [
 const botDe = ua => ART_BOTS.find(b => b.re.test(String(ua || ''))) || null;
 let artVisitasPurga = 0;
 app.use((req, res, next) => {
-  if ((req.method === 'GET' || req.method === 'HEAD') && /^\/(articulos|guias|preguntas)(\/|\.|$)/.test(req.path) && !req.path.startsWith('/articulos/img/')) {
+  if ((req.method === 'GET' || req.method === 'HEAD') && /^\/(articulos|guias|preguntas|blog|servicios|lector|llms\.txt)(\/|\.|$)/.test(req.path) && !req.path.startsWith('/articulos/img/') && !req.path.startsWith('/lector/')) {
     const b = botDe(req.get('user-agent'));
     if (b) {
       const ruta = req.path.replace(/\/+$/, '').slice(0, 200) || '/';
@@ -11270,7 +11678,7 @@ for (const tipo of ART_TIPOS) {
       const ip = String(req.get('x-acros-ip') || ipFreno(req) || '').slice(0, 64);
       if (!frenoComentario(ip)) return vuelta('gracias');
       await pool.execute('INSERT INTO articulos_comentarios (articulo_id, nombre, texto) VALUES (?, ?, ?)', [f[0].id, nombre, texto]);
-      avisarAdmin('Nuevo comentario por revisar', 'Un lector ha comentado un artículo de la web. Revísalo en el panel: Artículos y guías → Comentarios.');
+      avisarAdmin('Nuevo comentario por revisar', 'Un lector ha comentado un artículo de la web. Revísalo en el panel: Blog → Comentarios.');
       vuelta('gracias');
     } catch (e) { console.error('Comentario:', e); vuelta('error'); }
   });
@@ -11284,10 +11692,10 @@ for (const tipo of ART_TIPOS) {
   app.get(base + '/:slug([a-z0-9-]{1,100})', async (req, res) => {
     try {
       const [f] = await pool.execute('SELECT * FROM articulos WHERE tipo = ? AND slug = ? AND publicado IS NOT NULL', [tipo, req.params.slug]);
-      if (!f.length) return enviarHtml(res, htmlNoEncontrado(tipo), 404);
+      if (!f.length) return enviarHtml(res, htmlNoEncontrado(tipo, req.query.editar === '1'), 404);
       const d = JSON.parse(f[0].publicado), autor = await autorPublico(await firmanteDe(d, f[0])), comentarios = await comentariosPublicos(f[0].id);
       const aviso = ['gracias', 'error'].includes(req.query.comentario) ? req.query.comentario : '';
-      enviarHtml(res, await htmlPaginaArticulo(tipo, f[0].slug, d, autor, { id: f[0].id, publicado: f[0].publicado_en, actualizado: f[0].actualizado_publico_en, comentarios, aviso }, false));
+      enviarHtml(res, await htmlPaginaArticulo(tipo, f[0].slug, d, autor, { id: f[0].id, publicado: f[0].publicado_en, actualizado: f[0].actualizado_publico_en, comentarios, aviso }, false, req.query.editar === '1'));
     } catch (e) { console.error('Página de artículo:', e); res.status(500).send('Error'); }
   });
 }
@@ -11296,10 +11704,11 @@ app.get(['/articulos/img/:id([a-f0-9]{32})', '/articulos/img/:id([a-f0-9]{32}).j
   if (!f.length) return res.status(404).end();
   res.set({ 'Content-Type': f[0].tipo, 'Cache-Control': 'public, max-age=31536000, immutable', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'", 'X-Content-Type-Options': 'nosniff' }).send(f[0].datos);
 });
+app.get('/blog', async (req, res) => { try { enviarHtml(res, await htmlPortadaBlog(req.query || {})); } catch (e) { console.error('Portada del blog:', e); res.status(500).send('Error'); } });
 app.get('/articulos/sitemap.xml', async (req, res) => {
   const todos = await enlacesPublicados(null), base = artUrlBase();
   const [pq] = await pool.query("SELECT slug, COALESCE(actualizado_en, publicado_en) actualizado FROM preguntas WHERE estado = 'publicada'");
-  const urls = [[base + '/articulos', null], [base + '/guias', null], [base + '/preguntas', null], ...todos.map(e => [base + ART_RUTA[e.tipo] + '/' + e.slug, e.actualizado]), ...pq.map(x => [base + '/preguntas/' + x.slug, x.actualizado])];
+  const urls = [[base + '/servicios', await fechaServiciosWeb()], ...((await lectorWeb().then(w => !!w.activo, () => false)) ? [[base + '/lector', null]] : []), [base + '/blog', null], [base + '/articulos', null], [base + '/guias', null], [base + '/preguntas', null], ...todos.map(e => [base + ART_RUTA[e.tipo] + '/' + e.slug, e.actualizado]), ...pq.map(x => [base + '/preguntas/' + x.slug, x.actualizado])];
   res.set('Content-Type', 'application/xml; charset=utf-8').send('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + urls.map(([u, d]) => '<url><loc>' + ESC_HTML(u) + '</loc>' + (d ? '<lastmod>' + new Date(d).toISOString().slice(0, 10) + '</lastmod>' : '') + '</url>').join('') + '</urlset>');
 });
 
@@ -11526,10 +11935,9 @@ app.delete('/api/admin/articulos-comentarios/:id(\\d+)', requiereSesionAsesor, a
 
 // ---------------- 03/12: imágenes para compartir. El servidor dice qué hay que dibujar; el panel lo dibuja y lo sube.
 // 04/12 (Bernardo): los índices llevan la imagen de la marca (web/marca/compartir/); el panel ya no les dibuja tarjeta.
+// 04/12 (14:54, Bernardo): las preguntas tampoco: todas llevan la de «Preguntas y respuestas» (web/marca/compartir/).
 async function compartirQueDibujar() {
   const l = [];
-  const [pq] = await pool.query("SELECT id, titulo FROM preguntas WHERE estado = 'publicada'");
-  pq.forEach(x => l.push({ clave: 'pregunta:' + x.id, etiqueta: 'Preguntas y respuestas', titulo: x.titulo, pie: 'acrosfi.es/preguntas', cta: '¡Pregúntanos tus dudas!', v: 2 }));
   for (const e of await enlacesPublicadosConId()) {
     const guia = e.tipo === 'guia';
     if (e.d.portada) l.push({ clave: 'articulo:' + e.id, portada: e.d.portada });
@@ -11753,27 +12161,28 @@ async function lecturasPreguntas() {
   const pub = await enlacesPublicados();
   return l.map(x => pub.find(e => e.tipo === x.tipo && e.slug === x.slug)).filter(Boolean).slice(0, 3);
 }
-async function htmlLadoPreguntas({ x, temaActual } = {}) {
-  const bloques = [];
+async function htmlLadoPreguntas({ x, temaActual, D = twCache } = {}) {
+  const bloques = [], E = (et, at, k, d) => twEl(D, et, at, k, d);   // 06/12: textos editables en el panel
   if (x) {
     // Primero las del mismo tema (con su título); si son pocas, se completa con otras hasta 5
     const [rel] = await pool.execute("SELECT slug, titulo, (tema <=> ?) mismo FROM preguntas WHERE estado = 'publicada' AND id <> ? ORDER BY (tema <=> ?) DESC, (subtema <=> ?) DESC, publicado_en DESC LIMIT 5", [x.tema || null, x.id, x.tema || null, x.subtema || null]);
     const li = l => '<ul>' + l.map(o => '<li><a href="/preguntas/' + o.slug + '">' + ESC_HTML(o.titulo) + '</a></li>').join('') + '</ul>';
     const mismo = x.tema ? rel.filter(o => o.mismo) : [], otras = rel.filter(o => !mismo.includes(o));
     if (mismo.length) bloques.push('<section><h2>Más sobre ' + ESC_HTML(x.tema.toLowerCase()) + '</h2>' + li(mismo) + '</section>');
-    if (otras.length) bloques.push('<section><h2>Otras preguntas</h2>' + li(otras) + '</section>');
+    if (otras.length) bloques.push('<section>' + E('h2', '', 'blog.lado.otras', 'Otras preguntas') + li(otras) + '</section>');
   } else {
     const [des] = await pool.execute("SELECT slug, titulo, tema, subtema FROM preguntas WHERE estado = 'publicada' AND destacada = 1" + (temaActual ? ' AND tema = ?' : '') + ' ORDER BY publicado_en DESC LIMIT 5', temaActual ? [temaActual] : []);
-    if (des.length) bloques.push('<section><h2>Las más preguntadas</h2><ul>' + des.map(o => '<li><a href="/preguntas/' + o.slug + '">' + ESC_HTML(o.titulo) + '</a>' + (o.subtema || o.tema ? '<small>' + ESC_HTML(o.subtema || o.tema) + '</small>' : '') + '</li>').join('') + '</ul></section>');
+    if (des.length) bloques.push('<section>' + E('h2', '', 'blog.lado.mas_preguntadas', 'Las más preguntadas') + '<ul>' + des.map(o => '<li><a href="/preguntas/' + o.slug + '">' + ESC_HTML(o.titulo) + '</a>' + (o.subtema || o.tema ? '<small>' + ESC_HTML(o.subtema || o.tema) + '</small>' : '') + '</li>').join('') + '</ul></section>');
   }
   const lect = await lecturasPreguntas();
-  if (lect.length) bloques.push('<section><h2>Para leer con calma</h2><ul>' + lect.map(e => '<li><a href="' + ART_RUTA[e.tipo] + '/' + e.slug + '">' + ESC_HTML(e.d.titulo || e.slug) + '</a><small>' + (e.tipo === 'guia' ? 'Guía paso a paso' : 'Artículo') + '</small></li>').join('') + '</ul></section>');
+  if (lect.length) bloques.push('<section>' + E('h2', '', 'blog.lado.leer', 'Para leer con calma') + '<ul>' + lect.map(e => '<li><a href="' + ART_RUTA[e.tipo] + '/' + e.slug + '">' + ESC_HTML(e.d.titulo || e.slug) + '</a>' + (e.tipo === 'guia' ? E('small', '', 'blog.lado.guia', 'Guía paso a paso') : E('small', '', 'blog.lado.articulo', 'Artículo')) + '</li>').join('') + '</ul></section>');
   if (!x) {
     const [cu] = await pool.query("SELECT tema, COUNT(*) n FROM preguntas WHERE estado = 'publicada' AND tema IS NOT NULL AND tema <> '' GROUP BY tema");
     const orden = (await temasPreguntas()).map(t => t.tema), cuenta = cu.sort((a, b) => (orden.indexOf(a.tema) + 1 || 99) - (orden.indexOf(b.tema) + 1 || 99));
-    if (cuenta.length > 1) bloques.push('<section class="pq-temas-l"><h2>Por temas</h2><ul>' + cuenta.map(t => '<li><a href="/preguntas?tema=' + encodeURIComponent(t.tema) + '"' + (t.tema === temaActual ? ' aria-current="page"' : '') + '>' + ESC_HTML(t.tema) + '<span>' + t.n + '</span></a></li>').join('') + '</ul></section>');
+    if (cuenta.length > 1) bloques.push('<section class="pq-temas-l">' + E('h2', '', 'blog.lado.temas', 'Por temas') + '<ul>' + cuenta.map(t => '<li><a href="/preguntas?tema=' + encodeURIComponent(t.tema) + '"' + (t.tema === temaActual ? ' aria-current="page"' : '') + '>' + ESC_HTML(t.tema) + '<span>' + t.n + '</span></a></li>').join('') + '</ul></section>');
   }
-  bloques.push('<section class="pq-asesor"><strong>¿Tu caso es más complejo?</strong><p>Deja que te lo miremos nosotros: tus exchanges, wallets, operativa y errores.</p><p>Te diremos cuánto pagarías, y si hubiera manera de rebajarlo.</p><p>Si lo necesitas, te preparamos la declaración.</p><a class="pq-asesor-btn" href="/empieza-aqui">Pide presupuesto</a><span class="pq-asesor-tel">o llámanos al <a href="tel:+34668170020">668 17 00 20</a></span></section>');
+  bloques.push('<section class="pq-asesor">' + E('strong', '', 'blog.lado.asesor_titulo', '¿Tu caso es más complejo?') + E('p', '', 'blog.lado.asesor_1', 'Deja que te lo miremos nosotros: tus exchanges, wallets, operativa y errores.') + E('p', '', 'blog.lado.asesor_2', 'Te diremos cuánto pagarías, y si hubiera manera de rebajarlo.') +
+    E('p', '', 'blog.lado.asesor_3', 'Si lo necesitas, te preparamos la declaración.') + E('a', 'class="pq-asesor-btn" href="/empieza-aqui"', 'blog.lado.asesor_boton', 'Pide presupuesto') + E('span', 'class="pq-asesor-tel"', 'blog.lado.asesor_tel', 'o llámanos al <a href="tel:+34668170020">668 17 00 20</a>') + '</section>');
   return '<aside class="pq-lado" aria-label="Más contenido">' + bloques.join('') + '</aside>';
 }
 // 20/11 (Vikn): primer paquete de 20 preguntas para que /preguntas no arranque vacía.
@@ -11993,23 +12402,24 @@ const pregParrafos = t => String(t || '').split(/\n\s*\n|\n/).map(x => x.trim())
 // Primer párrafo; si es largo, se corta en un espacio (nunca a mitad de palabra) y se cierra con «…»
 const pregCorta = (x, n) => x.length <= n ? x : x.slice(0, x.lastIndexOf(' ', n - 1) > n * 0.6 ? x.lastIndexOf(' ', n - 1) : n - 1).replace(/[\s,;:.]+$/, '') + '…';
 const pregPrimera = (t, n = 220) => pregCorta(artPlano(String(t || '').split(/\n/)[0]), n);
-function htmlFormPregunta(aviso, temas) {
+function htmlFormPregunta(aviso, temas, D = twCache) {
+  const E = (et, at, k, d) => twEl(D, et, at, k, d);   // 06/12: textos editables en el panel
   const datos = JSON.stringify(temas || []).replace(/</g, '\\u003c');
   return '<form class="pq-form" id="preguntar" method="post" action="/preguntas">' +
     // 20/11 (Vikn): sin caja dentro de caja. Un solo campo, como una barra de chat, con el botón dentro.
     '<div class="pq-caja"><label for="pq-texto" class="pq-vh">Tu pregunta</label><textarea id="pq-texto" name="pregunta" required minlength="8" maxlength="1500" rows="3" placeholder="Escribe aquí tu duda. Por ejemplo: ¿tengo que declarar si solo compré y no he vendido nada?"></textarea>' +
-    '<button type="submit" class="ar-btn pq-enviar">Enviar la pregunta</button></div>' +
+    '<button type="submit" class="ar-btn pq-enviar">' + E('span', '', 'blog.preguntas.enviar', 'Enviar la pregunta') + '</button></div>' +
     '<p class="pq-error" id="pq-error" role="alert" hidden></p>' +
     '<input type="hidden" name="tema"><input type="hidden" name="subtema">' +
     // Sin programación en la página (raro): el tema se elige aquí
     '<noscript><label>¿Sobre qué es?<select name="tema_sin_js">' + (temas || []).map(t => t.sub.length ? t.sub.map(x => '<option value="' + ESC_HTML(t.tema + '|' + x) + '">' + ESC_HTML(t.tema + ': ' + x) + '</option>').join('') : '<option value="' + ESC_HTML(t.tema + '|') + '">' + ESC_HTML(t.tema) + '</option>').join('') + '</select></label></noscript>' +
     '<label class="ar-oculto" aria-hidden="true">No rellenar<input name="web" tabindex="-1" autocomplete="off"></label>' +
-    (aviso === 'gracias' ? '<p class="pq-ok" role="status">Gracias. Si es una duda que le sirve a más gente, la responderemos aquí.</p>' : aviso === 'error' ? '<p class="pq-ok" role="alert">Escribe tu pregunta, elige de qué es y vuelve a enviarla.</p>' : '') +
+    (aviso === 'gracias' ? E('p', 'class="pq-ok" role="status"', 'blog.preguntas.gracias', 'Gracias. Si es una duda que le sirve a más gente, la responderemos aquí.') : aviso === 'error' ? E('p', 'class="pq-ok" role="alert"', 'blog.preguntas.error', 'Escribe tu pregunta, elige de qué es y vuelve a enviarla.') : '') +
     '</form>' +
     // Al pulsar «Enviar la pregunta»: dos clics (tema y subtema) y se envía. El aviso de anonimato va en el primer paso.
     '<dialog class="pq-aviso" id="pq-aviso" aria-labelledby="pq-paso-t"><button type="button" class="pq-cerrar" data-pq-cerrar aria-label="Cerrar">×</button><div class="pq-cuerpo"><h2 id="pq-paso-t"></h2><div class="pq-opciones" id="pq-opciones"></div>' +
     '<button type="button" class="pq-atras" data-pq-atras hidden>← Volver</button>' +
-    '<p class="pq-nota">Tu pregunta es anónima: no pongas tu nombre, tu correo ni cifras de tu declaración. Si la respondemos, saldrá publicada aquí para que le sirva a más gente.</p></div></dialog>' +
+    E('p', 'class="pq-nota"', 'blog.preguntas.anonima', 'Tu pregunta es anónima: no pongas tu nombre, tu correo ni cifras de tu declaración. Si la respondemos, saldrá publicada aquí para que le sirva a más gente.') + '</div></dialog>' +
     '<script>' + PREG_DIALOGO_JS.replace('__TEMAS__', () => datos) + '</script>';
 }
 // 20/11 (Vikn): transiciones del diálogo, inspiradas en las del Área (Acros 8): lo que se va se funde hacia arriba y lo
@@ -12067,12 +12477,13 @@ f.addEventListener("submit",function(e){if(ok)return;e.preventDefault();var n=tx
   foco();});
 })();`;
 async function htmlIndicePreguntas(q) {
+  const D = twDe(q), editar = q.editar === '1', E = (et, at, k, d) => twEl(D, et, at, k, d);   // 06/12: textos editables en el panel
   const temasP = await temasPreguntas();
   const nombresP = temasP.map(t => t.tema);
   const tema = q.tema && /^[^<>"]{1,40}$/.test(String(q.tema)) ? String(q.tema) : '';
   const [f] = await pool.execute("SELECT p.slug, p.titulo, p.respuesta, p.tema, p.subtema, p.publicado_en FROM preguntas p WHERE p.estado = 'publicada' ORDER BY p.publicado_en DESC LIMIT 300");
   const temas = [...new Set((await pool.query("SELECT DISTINCT tema FROM preguntas WHERE estado = 'publicada' AND tema IS NOT NULL AND tema <> ''"))[0].map(x => x.tema))];
-  const filtros = temas.length ? '<nav class="pq-pestanas" aria-label="Filtrar por tema"><a href="/preguntas" data-tema=""' + (!tema ? ' aria-current="page"' : '') + '>Todas</a>' + nombresP.concat(temas.filter(t => !nombresP.includes(t))).filter(t => temas.includes(t)).map(t => '<a href="/preguntas?tema=' + encodeURIComponent(t) + '" data-tema="' + ESC_HTML(t) + '"' + (t === tema ? ' aria-current="page"' : '') + '>' + ESC_HTML(t) + '</a>').join('') + '</nav>' +
+  const filtros = temas.length ? '<nav class="pq-pestanas" aria-label="Filtrar por tema"><a href="/preguntas" data-tema="" data-texto="blog.preguntas.todas"' + (!tema ? ' aria-current="page"' : '') + '>' + twTexto(D, 'blog.preguntas.todas', 'Todas') + '</a>' + nombresP.concat(temas.filter(t => !nombresP.includes(t))).filter(t => temas.includes(t)).map(t => '<a href="/preguntas?tema=' + encodeURIComponent(t) + '" data-tema="' + ESC_HTML(t) + '"' + (t === tema ? ' aria-current="page"' : '') + '>' + ESC_HTML(t) + '</a>').join('') + '</nav>' +
     // 20/11 (Vikn): cambiar de tema sin recargar; la raya de la pestaña anterior se encoge y la nueva crece
     '<script>(function(){var n=document.querySelector(".pq-pestanas");if(!n)return;' +
     'function ir(t,p){n.querySelectorAll("a[data-tema]").forEach(function(a){if(a.getAttribute("data-tema")===t)a.setAttribute("aria-current","page");else a.removeAttribute("aria-current");});' +
@@ -12080,16 +12491,16 @@ async function htmlIndicePreguntas(q) {
     'if(p&&/^\\/preguntas\\/?$/.test(location.pathname))history.pushState({t:t},"","/preguntas"+(t?"?tema="+encodeURIComponent(t):""));}' +
     'n.addEventListener("click",function(e){var a=e.target.closest("a[data-tema]");if(!a||e.metaKey||e.ctrlKey||e.shiftKey)return;e.preventDefault();ir(a.getAttribute("data-tema"),true);});' +
     'window.addEventListener("popstate",function(e){ir((e.state&&e.state.t)||new URLSearchParams(location.search).get("tema")||"",false);});})();</script>' : '';
-  const lista = f.length ? '<ol class="pq-lista">' + f.map(x => '<li data-tema="' + ESC_HTML(x.tema || '') + '"' + (tema && x.tema !== tema ? ' hidden' : '') + '><a class="t" href="/preguntas/' + x.slug + '">' + ESC_HTML(x.titulo) + '</a><p>' + ESC_HTML(pregPrimera(x.respuesta)) + '</p><small class="pq-meta">' + [[x.tema, x.subtema].filter(Boolean).join(' › '), 'Respondida el ' + artFecha(x.publicado_en)].filter(Boolean).map(t => '<span>' + ESC_HTML(t) + '</span>').join('') + '</small></li>').join('') + '</ol>'
-    : '<p style="margin-top:20px">Todavía no hay preguntas respondidas' + (tema ? ' de este tema' : '') + '. La tuya puede ser la primera.</p>';
-  const cuerpo = '<div class="pq-rej"><div class="pq-principal"><header class="pq-cab"><h1 class="ar-h1">¡Te respondemos!</h1><p class="ar-entr">Pregúntanos tus dudas sobre criptos e impuestos, ¡te las respondemos!</p></header>' +
-    htmlFormPregunta(q.pregunta, temasP) + filtros + lista + '</div>' + await htmlLadoPreguntas({ temaActual: tema }) + '</div>';
+  const lista = f.length ? '<ol class="pq-lista">' + f.map(x => '<li data-tema="' + ESC_HTML(x.tema || '') + '"' + (tema && x.tema !== tema ? ' hidden' : '') + '><a class="t" href="/preguntas/' + x.slug + '">' + ESC_HTML(x.titulo) + '</a><p>' + ESC_HTML(pregPrimera(x.respuesta)) + '</p><small class="pq-meta">' + ([x.tema, x.subtema].filter(Boolean).length ? '<span>' + ESC_HTML([x.tema, x.subtema].filter(Boolean).join(' › ')) + '</span>' : '') + '<span>' + E('span', '', 'blog.etiqueta.respondida', 'Respondida el') + ' ' + artFecha(x.publicado_en) + '</span></small></li>').join('') + '</ol>'
+    : tema ? E('p', 'style="margin-top:20px"', 'blog.preguntas.vacio_tema', 'Todavía no hay preguntas respondidas de este tema. La tuya puede ser la primera.') : E('p', 'style="margin-top:20px"', 'blog.preguntas.vacio', 'Todavía no hay preguntas respondidas. La tuya puede ser la primera.');
+  const cuerpo = '<div class="pq-rej"><div class="pq-principal"><header class="pq-cab">' + E('h1', 'class="ar-h1"', 'blog.preguntas.titulo', '¡Te respondemos!') + E('p', 'class="ar-entr"', 'blog.preguntas.entradilla', 'Pregúntanos tus dudas sobre criptos e impuestos, ¡te las respondemos!') + '</header>' +
+    htmlFormPregunta(q.pregunta, temasP, D) + filtros + lista + '</div>' + await htmlLadoPreguntas({ temaActual: tema, D }) + '</div>';
   const base = artUrlBase();
   // 20/11 (Vikn): la frase descriptiva no se enseña en la página (a la vista parece hecha con IA), pero la leen buscadores
   // e IA en la descripción, en estos datos estructurados y en /preguntas.md. Nada de texto oculto en la página.
   const jsonld = [{ '@context': 'https://schema.org', '@type': 'CollectionPage', name: 'Preguntas y respuestas sobre criptomonedas e impuestos', description: PREG_DESCRIPCION, url: base + '/preguntas', inLanguage: 'es-ES',
     about: PREG_SOBRE.map(name => ({ '@type': 'Thing', name })), publisher: { '@type': 'Organization', name: 'Acros', url: base, description: ACROS_ORG_DESC, knowsAbout: PREG_SOBRE }, hasPart: f.slice(0, 50).map(x => ({ '@type': 'QAPage', name: x.titulo, url: base + '/preguntas/' + x.slug })) }];
-  return marco({ compartir: null, titulo: 'Preguntas y respuestas sobre criptomonedas e impuestos | Acros', descripcion: PREG_META, canonico: '/preguntas' + (tema ? '?tema=' + encodeURIComponent(tema) : ''), cuerpo: '<style>' + PREG_CSS + '</style>' + cuerpo, jsonld, md: '/preguntas.md', actual: 'preguntas' });
+  return marco({ compartir: null, titulo: 'Preguntas y respuestas sobre criptomonedas e impuestos | Acros', descripcion: PREG_META, canonico: '/preguntas' + (tema ? '?tema=' + encodeURIComponent(tema) : ''), cuerpo: '<style>' + PREG_CSS + '</style>' + cuerpo, jsonld, md: '/preguntas.md', actual: 'preguntas', editar });
 }
 const PREG_DESCRIPCION = 'Preguntas reales sobre criptomonedas e impuestos en España (renta, modelo 721, staking, DeFi, exchanges, residencia fiscal), respondidas por los asesores de Acros, asesoría fiscal especializada en cripto con economista colegiado en el Colegio de Economistas de Madrid.';
 // Lo que enseña Google debajo del título (unos 150 caracteres): palabras clave y quién responde, en tono natural
@@ -12127,16 +12538,17 @@ function jsonLdPregunta(x, autor) {
   }, { '@context': 'https://schema.org', '@type': 'BreadcrumbList', itemListElement: [
     { '@type': 'ListItem', position: 1, name: 'Preguntas y respuestas', item: base + '/preguntas' }, { '@type': 'ListItem', position: 2, name: x.titulo, item: url }] }];
 }
-async function htmlPregunta(x, autor) {
+async function htmlPregunta(x, autor, editar) {
+  const D = twDe({ editar: editar ? '1' : '' }), E = (et, at, k, df) => twEl(D, et, at, k, df);   // 06/12: textos editables en el panel
   // 03/12 (Bernardo, por Acros 12): sin foto o sin persona, el logo de Acros; nunca un círculo vacío
   const foto = autor && autor.foto ? '<img src="/api/web/imagen/' + ESC_HTML(autor.foto) + '" alt="">' : '<span class="sin con-logo" aria-hidden="true">' + ART_LOGO + '</span>';
-  const cuerpo = '<div class="pq-rej"><div class="pq-principal"><nav class="ar-ruta" aria-label="Ruta"><a href="/preguntas">Preguntas y respuestas</a> <span aria-hidden="true">›</span> ' + (x.tema ? '<a href="/preguntas?tema=' + encodeURIComponent(x.tema) + '">' + ESC_HTML(x.tema) + '</a>' + (x.subtema ? ' <span aria-hidden="true">›</span> ' + ESC_HTML(x.subtema) : '') : 'Pregunta') + '</nav>' +
+  const cuerpo = '<div class="pq-rej"><div class="pq-principal"><nav class="ar-ruta" aria-label="Ruta"><a href="/preguntas">' + E('span', '', 'blog.ruta.preguntas', 'Preguntas y respuestas') + '</a> <span aria-hidden="true">›</span> ' + (x.tema ? '<a href="/preguntas?tema=' + encodeURIComponent(x.tema) + '">' + ESC_HTML(x.tema) + '</a>' + (x.subtema ? ' <span aria-hidden="true">›</span> ' + ESC_HTML(x.subtema) : '') : E('span', '', 'blog.ruta.pregunta', 'Pregunta')) + '</nav>' +
     '<h1 class="ar-h1" style="max-width:820px">' + ESC_HTML(x.titulo) + '</h1>' +
     '<section class="pq-resp ar-cuerpo">' + pregParrafos(x.respuesta) +
-    '<div class="pq-firma">' + foto + '<span>' + (autor ? 'Responde <strong style="color:var(--titular)">' + ESC_HTML(autor.nombre) + '</strong>, ' + ESC_HTML(autor.puesto) + '<br>' : 'Responde el equipo de Acros<br>') + 'Respondida el ' + artFecha(x.publicado_en) + (x.actualizado_en && artFecha(x.actualizado_en) !== artFecha(x.publicado_en) ? '. Actualizada el ' + artFecha(x.actualizado_en) : '') + '</span></div></section>' +
-    '<section class="pq-otra"><h2 style="margin:0 0 8px;font-size:17px;color:var(--titular)">¿Tienes otra duda?</h2>' + htmlFormPregunta('', await temasPreguntas()) + '</section></div>' + await htmlLadoPreguntas({ x }) + '</div>' +
-    '<section class="ar-franja"><span>¿Cuánto pagarías tú si el año acabara hoy?</span><a class="ar-btn claro" href="/simulador">Probar SimulAcros</a></section>';
-  return marco({ compartir: await imagenCompartir('pregunta:' + x.id), titulo: x.titulo + ' | Acros', descripcion: pregPrimera(x.respuesta, 155), canonico: '/preguntas/' + x.slug, cuerpo: '<style>' + PREG_CSS + '</style>' + cuerpo, jsonld: jsonLdPregunta(x, autor), md: '/preguntas/' + x.slug + '.md', actual: 'preguntas' });
+    '<div class="pq-firma">' + foto + '<span>' + (autor ? E('span', '', 'blog.pregunta.responde', 'Responde') + ' <strong style="color:var(--titular)">' + ESC_HTML(autor.nombre) + '</strong>, ' + ESC_HTML(autor.puesto) + '<br>' : E('span', '', 'blog.pregunta.equipo', 'Responde el equipo de Acros') + '<br>') + E('span', '', 'blog.etiqueta.respondida', 'Respondida el') + ' ' + artFecha(x.publicado_en) + (x.actualizado_en && artFecha(x.actualizado_en) !== artFecha(x.publicado_en) ? '. ' + E('span', '', 'blog.pregunta.actualizada', 'Actualizada el') + ' ' + artFecha(x.actualizado_en) : '') + '</span></div></section>' +
+    '<section class="pq-otra">' + E('h2', 'style="margin:0 0 8px;font-size:17px;color:var(--titular)"', 'blog.pregunta.otra', '¿Tienes otra duda?') + htmlFormPregunta('', await temasPreguntas(), D) + '</section></div>' + await htmlLadoPreguntas({ x, D }) + '</div>' +
+    '<section class="ar-franja">' + E('span', '', 'blog.articulos.franja', '¿Cuánto pagarías tú si el año acabara hoy?') + E('a', 'class="ar-btn claro" href="/simulador"', 'blog.boton.simulador', 'Probar SimulAcros') + '</section>';
+  return marco({ compartir: null, titulo: x.titulo + ' | Acros', social: x.titulo, descripcion: pregPrimera(x.respuesta, 155), canonico: '/preguntas/' + x.slug, cuerpo: '<style>' + PREG_CSS + '</style>' + cuerpo, jsonld: jsonLdPregunta(x, autor), md: '/preguntas/' + x.slug + '.md', actual: 'preguntas', editar });
 }
 function mdPregunta(x, autor) {
   return ['# ' + x.titulo, '', 'Fuente: ' + artUrlBase() + '/preguntas/' + x.slug + (autor ? ' | Responde: ' + autor.nombre + ', ' + autor.puesto : '') + ' | Respondida: ' + artFecha(x.publicado_en), '',
@@ -12159,7 +12571,7 @@ app.post('/preguntas', artFormulario, async (req, res) => {
     if (texto.length < 8 || !tema || (cat.sub.length && !subtema)) return vuelta('error');
     if (!frenoComentario(String(req.get('x-acros-ip') || ipFreno(req) || '').slice(0, 64))) return vuelta('gracias');
     await pool.execute('INSERT INTO preguntas (original, tema, subtema) VALUES (?, ?, ?)', [texto, tema, subtema || null]);
-    avisarAdmin('Nueva pregunta en la web', 'Alguien ha enviado una pregunta. Respóndela en el panel: Artículos y guías → Preguntas.');
+    avisarAdmin('Nueva pregunta en la web', 'Alguien ha enviado una pregunta. Respóndela en el panel: Blog → Preguntas.');
     vuelta('gracias');
   } catch (e) { console.error('Pregunta:', e); vuelta('error'); }
 });
@@ -12173,8 +12585,9 @@ app.get('/preguntas/:slug([a-z0-9-]{1,120}).md', async (req, res) => {
 app.get('/preguntas/:slug([a-z0-9-]{1,120})', async (req, res) => {
   try {
     const x = await preguntaPublica(req.params.slug);
-    if (!x) return enviarHtml(res, marco({ titulo: 'No encontrado | Acros', descripcion: '', canonico: '/preguntas', cuerpo: '<h1 class="ar-h1">Esta pregunta no existe</h1><p><a href="/preguntas">Ver todas las preguntas</a></p>', actual: 'preguntas' }), 404);
-    enviarHtml(res, await htmlPregunta(x, await autorPublico(x.respondida_por_asesor_id)));
+    const ed = req.query.editar === '1', Dn = twDe(req.query);
+    if (!x) return enviarHtml(res, marco({ titulo: 'No encontrado | Acros', descripcion: '', canonico: '/preguntas', cuerpo: twEl(Dn, 'h1', 'class="ar-h1"', 'blog.no.pregunta', 'Esta pregunta no existe') + '<p>' + twEl(Dn, 'a', 'href="/preguntas"', 'blog.no.ver_preguntas', 'Ver todas las preguntas') + '</p>', actual: 'preguntas', previa: true, editar: ed }), 404);
+    enviarHtml(res, await htmlPregunta(x, await autorPublico(x.respondida_por_asesor_id), ed));
   } catch (e) { console.error('Pregunta:', e); res.status(500).send('Error'); }
 });
 
@@ -12493,7 +12906,7 @@ app.get('/api/admin/plataformas/reconocer', requiereSesionAsesor, async (req, re
 // abre hasta pagar; con el pago declarado, «En revisión desde…», chat abierto y contacto del asesor; la valoración va
 // aparte, debajo de «Te toca a ti».
 // ================================================================
-const FLUJO_GENERAL = { nombre: 'Acros', telefono: '668 17 00 20', whatsapp: '34668170020', correo: 'hola@acrosfi.es' };
+const FLUJO_GENERAL = { nombre: 'Acros', get telefono() { return telAcros().mostrar; }, get whatsapp() { return telAcros().wa; }, correo: 'hola@acrosfi.es' };   // 08/12: el teléfono, el de «Contacto»
 const MOTIVOS_RECHAZO = { caro: 'Me parece caro', menos: 'Necesito menos servicios', otra: 'Lo voy a hacer con otra empresa', luego: 'Lo dejo para más adelante', otro: 'Otro motivo' };
 const HITO_RE = /^(prop|acep|pago|docs|inf|fin):\d{1,10}$|^rec:[123]$|^hist$/;
 let FLUJO_DESDE = null;   // a partir de cuándo se celebra: lo de antes se da por visto (no se le celebra a nadie lo de hace meses)
@@ -12551,7 +12964,7 @@ async function hitosAhora(clienteId, conn) {
     if (p.estado === 'enviada' || p.estado === 'aceptada') h.push({ clave: 'prop:' + p.id, tipo: 'propuesta', en: p.creado_en, propuesta_id: p.id });
     if (p.estado === 'aceptada') h.push({ clave: 'acep:' + p.id, tipo: 'aceptada', en: p.aceptada_en || p.inicio_inmediato_en || p.actualizado_en, propuesta_id: p.id });
   }
-  const [pg] = await conn.execute("SELECT g.propuesta_id, MAX(g.confirmado_en) en FROM pagos g JOIN propuestas p ON p.id = g.propuesta_id WHERE p.cliente_id = ? AND g.estado = 'confirmado' GROUP BY g.propuesta_id", [clienteId]);
+  const [pg] = await conn.execute("SELECT g.propuesta_id, MAX(g.confirmado_en) en FROM pagos g JOIN propuestas p ON p.id = g.propuesta_id WHERE p.cliente_id = ? AND g.estado = 'confirmado' AND (g.hash_transaccion IS NULL OR g.hash_transaccion <> 'sin_coste') GROUP BY g.propuesta_id", [clienteId]);
   pg.forEach(x => h.push({ clave: 'pago:' + x.propuesta_id, tipo: 'pago', en: x.en, propuesta_id: x.propuesta_id }));
   // Documentación completa: todo lo pedido está validado (y se pidió algo)
   const [dc] = await conn.execute("SELECT d.propuesta_id, COUNT(*) n, SUM(d.estado = 'valido') v, MAX(d.subido_en) en FROM documentos_fiscales d JOIN propuestas p ON p.id = d.propuesta_id WHERE p.cliente_id = ? GROUP BY d.propuesta_id", [clienteId]);
@@ -12648,14 +13061,15 @@ async function historialDe(cliente, conn) {
 
 // Todo lo que necesita el Área de un cliente
 async function flujoDeCliente(clienteId, token) {
+  await asegurarPropuestasIva().catch(() => {});   // 08/12
   const conn = await pool.getConnection();
   try {
     await caducarPropuestas(clienteId);
     const [[cli]] = await conn.execute('SELECT id, correo, nombre, creado_en, estado FROM clientes WHERE id = ?', [clienteId]);
     if (!cli) return null;
-    const [ps] = await conn.execute(SQL_PROPUESTA_DE_ENTRADA.replace('SELECT token, estado', 'SELECT id, token, estado, servicios, importe_centimos, nota, motivo_tipo, motivo_rechazo, rechazada_en, token_expira_en, creado_en, cobro, creado_por_asesor_id'), [clienteId]);
+    const [ps] = await conn.execute(SQL_PROPUESTA_DE_ENTRADA.replace('SELECT token, estado', 'SELECT id, token, estado, servicios, importe_centimos, nota, motivo_tipo, motivo_rechazo, rechazada_en, token_expira_en, creado_en, cobro, creado_por_asesor_id, iva_modo, base_centimos, iva_centimos, descuentos'), [clienteId]);
     let p = ps[0] || null;
-    if (token) { const [pt] = await conn.execute('SELECT id, token, estado, servicios, importe_centimos, nota, motivo_tipo, motivo_rechazo, rechazada_en, token_expira_en, creado_en, cobro, creado_por_asesor_id FROM propuestas WHERE token = ? AND cliente_id = ?', [token, clienteId]); if (pt[0]) p = pt[0]; }   // por su enlace: esa propuesta
+    if (token) { const [pt] = await conn.execute('SELECT id, token, estado, servicios, importe_centimos, nota, motivo_tipo, motivo_rechazo, rechazada_en, token_expira_en, creado_en, cobro, creado_por_asesor_id, iva_modo, base_centimos, iva_centimos, descuentos FROM propuestas WHERE token = ? AND cliente_id = ?', [token, clienteId]); if (pt[0]) p = pt[0]; }   // por su enlace: esa propuesta
     // ¿Ya tiene su área de servicios por otro encargo? Entonces esto se ve allí, no aquí
     const [est] = await conn.execute("SELECT COUNT(*) n FROM propuestas p2 JOIN diligencias d ON d.propuesta_id = p2.id WHERE p2.cliente_id = ? AND p2.estado = 'aceptada' AND d.estado IN ('revision', 'examen', 'aprobado') AND p2.id <> ?", [clienteId, p ? p.id : 0]);
     const establecido = Number(est[0].n) > 0;
@@ -12668,7 +13082,7 @@ async function flujoDeCliente(clienteId, token) {
     else if (p.estado === 'aceptada') fase = 'aceptada';
     else fase = otra ? 'espera' : p.estado;   // rechazada o caducada
     let pago = null;
-    if (p) { const [g] = await conn.execute("SELECT metodo, estado, creado_en, confirmado_en FROM pagos WHERE propuesta_id = ? AND estado <> 'rechazado' ORDER BY (estado = 'confirmado') DESC, id DESC LIMIT 1", [p.id]); if (g[0]) pago = { metodo: g[0].metodo, estado: g[0].estado, desde: flujoISO(g[0].creado_en), confirmado_en: flujoISO(g[0].confirmado_en) }; }
+    if (p) { const [g] = await conn.execute("SELECT metodo, estado, creado_en, confirmado_en FROM pagos WHERE propuesta_id = ? AND estado <> 'rechazado' ORDER BY (estado = 'confirmado') DESC, id DESC LIMIT 1", [p.id]); if (g[0]) pago = { metodo: g[0].metodo, estado: g[0].estado, desde: flujoISO(g[0].creado_en), confirmado_en: flujoISO(g[0].confirmado_en) }; if (pago && pago.estado === 'confirmado') pago.factura = await facturaDePropuesta(p.id); }
     const [sol] = await conn.execute('SELECT servicios, creado_en FROM solicitudes_presupuesto WHERE correo = ? OR cliente_id = ? ORDER BY id DESC LIMIT 1', [cli.correo, clienteId]);
     let pedidos = []; if (sol[0]) { try { const x = JSON.parse(sol[0].servicios); pedidos = Array.isArray(x) ? x.map(String) : String(sol[0].servicios).split(','); } catch (e) { pedidos = String(sol[0].servicios || '').split(',').map(s => s.trim()).filter(Boolean); } }
     // Hitos: lo anterior a la puesta en marcha (o a la creación del cliente, si es anterior) se da por visto sin celebrarlo
@@ -12688,7 +13102,7 @@ async function flujoDeCliente(clienteId, token) {
     return {
       fase, establecido, pendientes: cli.estado === 'inerte' ? [] : pendientes, otra_pedida_en: otra ? flujoISO(otra.creado_en) : null, no_apto: cli.estado === 'inerte', devuelto: p ? (await asegurarDevoluciones().then(() => conn.execute("SELECT 1 FROM devoluciones WHERE propuesta_id = ? AND estado = 'hecha' LIMIT 1", [p.id])).then(([r]) => r.length > 0).catch(() => false)) : false,   // 26/11 (M4): sin tareas
       nombre: cli.nombre || '', antiguo,
-      propuesta: p ? { id: p.id, token: p.token, estado: p.estado, servicios, importe_centimos: p.importe_centimos, nota: p.nota || '', cobro: p.cobro || 'antes', dias_pago: DIAS_PLAZO_PAGO, expira_en: flujoISO(p.token_expira_en), creado_en: flujoISO(p.creado_en), motivo_tipo: p.motivo_tipo || null, motivo: p.motivo_rechazo || '' } : null,
+      propuesta: p ? { id: p.id, token: p.token, estado: p.estado, servicios, importe_centimos: p.importe_centimos, nota: p.nota || '', cobro: p.cobro || 'antes', dias_pago: DIAS_PLAZO_PAGO, iva: ivaParaCliente(p), invita_codigo: await invitaPideCodigo(clienteId, p), expira_en: flujoISO(p.token_expira_en), creado_en: flujoISO(p.creado_en), motivo_tipo: p.motivo_tipo || null, motivo: p.motivo_rechazo || '' } : null,
       pago, pedidos, solicitud_en: sol[0] ? flujoISO(sol[0].creado_en) : null,
       contacto: await contactoDeCliente(clienteId, conn),
       hitos, recorrido: [1, 2, 3].filter(n => vistos.has('rec:' + n)),
@@ -12861,7 +13275,7 @@ app.put('/api/admin/area-animaciones', requiereSesionAsesor, async (req, res) =>
 function resumenLimpio(r) {
   if (!r || typeof r !== 'object' || !Array.isArray(r.anios)) return null;
   const num = v => (v === null || v === undefined || v === '' || !isFinite(Number(v))) ? null : Math.round(Number(v) * 100) / 100;
-  const anios = r.anios.slice(0, 30).map(a => ({ ejercicio: Number(a && a.ejercicio) || null, compraventas: num(a.compraventas), staking: num(a.staking), airdrops: num(a.airdrops), liquidez: num(a.liquidez),
+  const anios = r.anios.slice(0, 30).map(a => ({ ejercicio: Number(a && a.ejercicio) || null, compraventas: num(a.compraventas), staking: num(a.staking), airdrops: num(a.airdrops), liquidez: num(a.liquidez), resultado: num(a.resultado), ingresos: num(a.ingresos),
     otros: Array.isArray(a.otros) ? a.otros.slice(0, 10).map(o => ({ concepto: String((o && o.concepto) || '').slice(0, 60), importe: num(o && o.importe) })).filter(o => o.concepto && o.importe !== null) : [] })).filter(a => a.ejercicio);
   return anios.length ? { tipo: String(r.tipo || 'pyg').slice(0, 20), anios } : null;
 }
@@ -12915,7 +13329,7 @@ function filaFormato(f) {
 }
 // Para el Área del cliente (sin sesión): solo lo que hace falta para reconocer
 app.get('/api/formatos-archivo', async (req, res) => {
-  try { const [f] = await pool.query('SELECT id, exchange, tipo, columnas, archivos, hojas, nombre_patron, extensiones FROM formatos_archivo'); res.set('Cache-Control', 'public, max-age=600'); res.json({ formatos: f.map(filaFormato).map(x => ({ id: x.id, exchange: x.exchange, tipo: x.tipo, columnas: x.columnas, archivos: x.archivos, hojas: x.hojas, nombre_patron: x.nombre_patron, extensiones: x.extensiones })) }); }
+  try { const [f] = await pool.query("SELECT id, exchange, tipo, columnas, archivos, hojas, nombre_patron, extensiones FROM formatos_archivo WHERE tipo <> 'informe_fiscal'"); /* 08/12: los informes fiscales en PDF son solo para el lector */ res.set('Cache-Control', 'public, max-age=600'); res.json({ formatos: f.map(filaFormato).map(x => ({ id: x.id, exchange: x.exchange, tipo: x.tipo, columnas: x.columnas, archivos: x.archivos, hojas: x.hojas, nombre_patron: x.nombre_patron, extensiones: x.extensiones })) }); }
   catch (e) { res.status(500).json({ error: 'No se pudieron cargar los formatos' }); }
 });
 app.get('/api/admin/formatos-archivo', requiereSesionAsesor, async (req, res) => {
@@ -13110,7 +13524,7 @@ function definicionInicialCripto() {
   return {
     formulario: 'cripto', nombre: 'Cripto', servicios: 'cripto',
     flujo: [
-      { id: 'b1', tipo: 'bateria', nombre: 'Batería 1 · Primeras preguntas', donde: 'web', obligatoria: true,
+      { id: 'b1', tipo: 'bateria', nombre: 'Batería 1: Primeras preguntas', donde: 'web', obligatoria: true,
         intro: ['<b>Son {n} preguntas y se responden en un minuto.</b> Con ellas preparamos tu propuesta sin tener que llamarte.',
                 '<b>No es un examen.</b> Si dudas, elige lo que más se parezca a tu caso. Cuanto más sincero seas, más rápido y más barato será tu servicio.',
                 '<b>Si alguna respuesta no es exacta, no pasa nada:</b> lo veremos al revisar tus documentos. Eso sí, nos llevará más tiempo entender tu caso y el servicio podría encarecerse.'],
@@ -13137,7 +13551,7 @@ function definicionInicialCripto() {
         ] },
       { id: 's-solicitud', tipo: 'sistema', nombre: 'Solicitud de presupuesto' },
       { id: 's-cuenta', tipo: 'sistema', nombre: 'Crear la cuenta' },
-      { id: 'b2', tipo: 'bateria', nombre: 'Batería 2 · Para tu presupuesto', donde: 'area', obligatoria: true, intro: [], espera: 0,
+      { id: 'b2', tipo: 'bateria', nombre: 'Batería 2: Para tu presupuesto', donde: 'area', obligatoria: true, intro: [], espera: 0,
         recordatorio: 'Recuerda: responder con sinceridad hace tu servicio más rápido y más barato.', plantilla: PLANTILLA_DEF,
         preguntas: [
           { id: 'exchanges', texto: '¿En qué exchanges o apps has operado?', tipo: 'varias', forma: 'rejilla', col: 4, opciones: EXCHANGES.map(t => op(slug(t), t, { burbujas: [b(t, 'cex', 22)] })).concat(EXCHANGES_MAS.map(t => op(slug(t), t, { mas: true, burbujas: [b(t, 'cex', 20)] }))) },
@@ -13161,7 +13575,7 @@ function definicionInicialCripto() {
         ] },
       { id: 's-propuesta', tipo: 'sistema', nombre: 'Propuesta' },
       { id: 's-servicio', tipo: 'sistema', nombre: 'Servicio en marcha' },
-      { id: 'b3', tipo: 'bateria', nombre: 'Batería final · ¿Acertaste?', donde: 'area', obligatoria: false, espera: 0, recordatorio: 'No hay respuestas buenas ni malas: es un juego.', plantilla: PLANTILLA_DEF,
+      { id: 'b3', tipo: 'bateria', nombre: 'Batería final: ¿Acertaste?', donde: 'area', obligatoria: false, espera: 0, recordatorio: 'No hay respuestas buenas ni malas: es un juego.', plantilla: PLANTILLA_DEF,
         intro: ['<b>Tu informe ya está listo.</b> Antes de enseñarte tu mapa cripto definitivo, juguemos un momento.', '<b>Adivina {n} cosas</b> sobre tus criptos y luego te enseñamos cuánto te acercaste.'],
         preguntas: [
           { id: 'g_operaciones', texto: '¿Cuántas operaciones crees que hiciste?', tipo: 'una', forma: 'recuadros', col: 2, alto: 'baja', expl: 'Cuenta cada compra, venta, cambio, envío o recompensa.', opciones: [op('o50', 'Menos de 50', { mapa: false }), op('o200', 'Entre 50 y 200', { mapa: false }), op('o1000', 'Entre 200 y 1.000', { mapa: false }), op('omas', 'Más de 1.000', { mapa: false })] },
@@ -13187,6 +13601,17 @@ async function prepararFormularios() {
   await aclaracionNoTrazabilidad();
   await walletsFueraDeExchanges();
   await menosEnPantalla();
+  await anadirBateriaAnual();   // 04/12
+  await nombresSinPunto();      // 06/12
+}
+// 06/12 (Bernardo: nada de «·» a la vista): los nombres de las baterías, con dos puntos («Batería 1: Primeras preguntas»).
+// Como versión nueva, y solo si alguno lo lleva (el cliente ve el nombre en su área).
+async function nombresSinPunto() {
+  const PM = /\s*\u00b7\s*/g, d = await leerDefinicion('cripto'); if (!d || !d.flujo.some(p => p.tipo === 'bateria' && /\u00b7/.test(p.nombre || ''))) return;
+  d.flujo.forEach(p => { if (p.tipo === 'bateria' && p.nombre) p.nombre = p.nombre.replace(PM, ': ').replace(/:\s*$/, ''); });
+  const version = d.version + 1; delete d.version;
+  await pool.query('INSERT IGNORE INTO formularios_def (formulario, version, definicion, nota) VALUES (?, ?, ?, ?)', ['cripto', version, JSON.stringify(d), 'Nombres de las baterías con dos puntos en vez de punto medio']);
+  console.log('Formularios: nombres de las baterías con dos puntos (versión ' + version + ')');
 }
 // 16/11 (Vikn): Exodus, Ledger Live, Trust Wallet, MetaMask, Bitget Wallet y Coinbase Wallet son wallets: salen de la pregunta de
 // exchanges (una vez, como versión nueva; quien ya las eligió las sigue viendo en sus respuestas). Ledger Live queda como «Ledger».
@@ -13252,6 +13677,50 @@ async function anadirPreguntaTrazabilidad() {
   await pool.query('INSERT IGNORE INTO formularios_def (formulario, version, definicion, nota) VALUES (?, ?, ?, ?)', ['cripto', version, JSON.stringify(d), 'Pregunta de trazabilidad previa añadida a la batería 2']);
   console.log('Formularios: pregunta de trazabilidad previa añadida (versión ' + version + ')');
 }
+// 04/12 (Bernardo): «la batería de cada año», ya rellena con el perfil cripto del cliente (lo que sabemos de otros años) para que
+// lo corrobore: exchanges, wallets y redes marcados; lo del año (ventas, futuros, valor a 31 de diciembre), en blanco. Entra UNA vez
+// como versión nueva, al final del recorrido, copiando las respuestas de las preguntas de la batería 2 tal como estén (sin tarifas,
+// para no sumar dos veces en la estimación). {anio} es el año por el que se pregunta: lo pone el Área al abrirla. «perfil»: qué parte
+// del perfil rellena la pregunta; «opcional»: se puede seguir sin marcar nada (quien este año no usó exchanges).
+const QUITAR_PRECIOS = o => { CAMPOS_PRECIO.forEach(k => { delete o[k]; }); (o.opciones || []).forEach(x => CAMPOS_PRECIO.forEach(k => { delete x[k]; })); return o; };
+function bateriaAnual(d) {
+  const qs = d.flujo.flatMap(p => p.preguntas || []), copia = (id, nuevo, extra) => { const q = qs.find(x => x.id === id); if (!q) return null;
+    const c = QUITAR_PRECIOS(JSON.parse(JSON.stringify(q))); delete c.dep; delete c.imgs; delete c.imgs_temporada; return Object.assign(c, { id: nuevo }, extra); };
+  const donde = copia('donde', 'a_donde', { perfil: 'donde', texto: '¿Dónde has tenido tus criptos en {anio}?', nota: 'Está marcado lo que ya sabemos. Cámbialo si en {anio} ha sido distinto.', expl: undefined });
+  if (donde) donde.opciones = donde.opciones.filter(o => o.id === 'cex' || o.id === 'wallet');
+  const dep = donde ? { pregunta: 'a_donde', respuestas: ['wallet'] } : undefined;
+  const preguntas = [donde,
+    copia('exchanges', 'a_exchanges', { perfil: 'exchanges', opcional: true, texto: '¿En qué exchanges o apps has operado en {anio}?', nota: 'Están marcados los que ya conocemos. Quita los que no hayas usado en {anio} y añade los nuevos.' }),
+    copia('wallets', 'a_wallets', { perfil: 'wallets', opcional: true, dep, texto: '¿Qué wallets has usado en {anio}?', nota: 'Están marcadas las que ya conocemos. Quita las que no hayas usado en {anio} y añade las nuevas.' }),
+    copia('redes', 'a_redes', { perfil: 'redes', opcional: true, dep, texto: '¿Qué redes has usado en {anio}?', nota: 'Están marcadas las que ya conocemos. Quita las que no hayas usado en {anio} y añade las nuevas.' }),
+    copia('ventas', 'a_ventas', { texto: '¿Has vendido o cambiado criptomonedas en {anio}?' }),
+    copia('futuros', 'a_futuros', { texto: '¿Has operado con futuros o con apalancamiento en {anio}?' }),
+    copia('valor', 'a_valor', { texto: '¿Cuánto valían tus criptos a 31 de diciembre de {anio}?' }),
+    copia('comentario', 'a_comentario', { texto: '¿Algo más que quieras contarnos?' })].filter(Boolean);
+  preguntas.forEach(q => Object.keys(q).forEach(k => { if (q[k] === undefined) delete q[k]; }));
+  // 06/12 (Bernardo): que se vea igual que la batería 2, también si su lienzo («Diseño») ya estaba retocado; luego se cambia aparte
+  const b2d = d.flujo.find(p => p.id === 'b2') || {};
+  return { id: 'anual', tipo: 'bateria', nombre: 'Batería de cada año', donde: 'area', obligatoria: false, espera: 6, plantilla: JSON.parse(JSON.stringify(b2d.plantilla || PLANTILLA_DEF)),
+    recordatorio: b2d.recordatorio || 'Recuerda: responder con sinceridad hace tu servicio más rápido y más barato.',
+    intro: ['Ya te conocemos: hemos marcado lo que sabemos de ti de otros años.', 'Solo tienes que quitar lo que ya no sea así y añadir lo nuevo.', 'Son {n} preguntas sobre tu {anio}.'],
+    preguntas };
+}
+async function anadirBateriaAnual() {
+  const [ya] = await pool.query("SELECT 1 FROM formularios_def WHERE formulario = 'cripto' AND definicion LIKE '%\"id\":\"anual\"%' LIMIT 1");
+  if (ya.length) return;
+  const d = await leerDefinicion('cripto'); if (!d || d.flujo.some(p => p.id === 'anual')) return;
+  d.flujo.push(bateriaAnual(d));
+  const version = d.version + 1; delete d.version;
+  await pool.query('INSERT IGNORE INTO formularios_def (formulario, version, definicion, nota) VALUES (?, ?, ?, ?)', ['cripto', version, JSON.stringify(d), 'Batería de cada año (ya rellena con el perfil del cliente)']);
+  console.log('Formularios: batería de cada año añadida (versión ' + version + ')');
+}
+// El año por el que se pregunta: de enero a junio, el que acaba de terminar (es la campaña); de julio a diciembre, el que está en curso
+// (fuera de campaña). En pruebas, CAMPANA_HOY=AAAA-MM-DD.
+function anioCampana(hoy) {
+  const f = String(hoy || process.env.CAMPANA_HOY || hoyMadridISO()).slice(0, 10), a = Number(f.slice(0, 4)), m = Number(f.slice(5, 7));
+  return m <= 6 ? { anio: a - 1, en_campana: true } : { anio: a, en_campana: false };
+}
+const conAnio = (t, anio) => String(t || '').replace(/\{anio\}/g, anio).replace(/\{anio_ant\}/g, anio - 1);
 // 25/11 (Vikn, opción C): el «No» de la trazabilidad previa lleva «Será la primera vez». Entra UNA vez como versión nueva y solo
 // si ese «No» no tiene aclaración; si alguna versión ya la tuvo, se respeta lo que haya.
 const ACLARACION_NO_TRAZA = 'Será la primera vez';
@@ -13275,30 +13744,55 @@ async function leerDefinicion(form, version) {
 }
 
 /* ---------- Validación de una definición (la usa el editor al guardar) ---------- */
+// 06/12 (Bernardo, «Preguntas»): todas las preguntas en un solo sitio. Una pregunta puede ir en varias baterías: es la misma
+// (mismo identificador y mismo contenido en todas), y lo que se cambia, cambia en todas. Las que no van en ninguna batería
+// esperan en «banco» (se pueden añadir a la batería de cada año de un cliente desde la vista previa).
+const jsonCanonico = v => JSON.stringify(v, (k, x) => x && typeof x === 'object' && !Array.isArray(x) ? Object.keys(x).sort().reduce((o, kk) => { o[kk] = x[kk]; return o; }, {}) : x);
+function validarPregunta(q) {
+  if (!q || typeof q !== 'object') return 'Hay una pregunta que no es válida';
+  if (!String(q.texto || '').trim()) return 'Hay una pregunta sin texto';
+  if (!['una', 'varias', 'anio', 'texto'].includes(q.tipo)) return 'Tipo de pregunta no válido en «' + q.texto + '»';
+  const oids = new Set(); for (const o of (q.opciones || [])) { if (!o || !o.id || oids.has(o.id)) return 'Respuesta repetida en «' + q.texto + '»'; oids.add(o.id); }
+  if ((q.tipo === 'una' || q.tipo === 'varias') && !(q.opciones || []).length) return '«' + q.texto + '» no tiene respuestas';
+  return null;
+}
 function validarDefinicion(d) {
   if (!d || !Array.isArray(d.flujo) || !d.flujo.length) return 'La definición no tiene recorrido';
+  if (d.banco !== undefined && d.banco !== null && !Array.isArray(d.banco)) return 'Las preguntas sin batería no son válidas';
   const pos = id => d.flujo.findIndex(p => p.id === id);
   for (const s of ['s-solicitud', 's-cuenta', 's-propuesta']) if (pos(s) < 0) return 'Falta el paso del sistema «' + s + '»';
-  const ids = new Set(), orden = [];
+  const canon = new Map(), orden = [], donde = new Map(), idQ = /^[a-z0-9_-]{1,40}$/;   // donde: id → [[batería, posición], …]
   for (const [i, p] of d.flujo.entries()) {
     if (p.tipo !== 'bateria') continue;
     if (!/^[a-z0-9_-]{1,40}$/.test(p.id || '')) return 'Batería con identificador no válido';
     if (p.donde === 'web' && i > pos('s-solicitud')) return '«' + p.nombre + '» va en la web: tiene que ir antes de la solicitud';
     if (p.donde === 'area' && i < pos('s-cuenta')) return '«' + p.nombre + '» va en el Área: tiene que ir después de crear la cuenta';
-    for (const q of (p.preguntas || [])) {
-      if (!/^[a-z0-9_-]{1,40}$/.test(q.id || '') || ids.has(q.id)) return 'Pregunta con identificador repetido o no válido: ' + (q.id || '?');
-      if (!String(q.texto || '').trim()) return 'Hay una pregunta sin texto';
-      if (!['una', 'varias', 'anio', 'texto'].includes(q.tipo)) return 'Tipo de pregunta no válido en «' + q.texto + '»';
-      const oids = new Set(); for (const o of (q.opciones || [])) { if (!o.id || oids.has(o.id)) return 'Respuesta repetida en «' + q.texto + '»'; oids.add(o.id); }
-      if ((q.tipo === 'una' || q.tipo === 'varias') && !(q.opciones || []).length) return '«' + q.texto + '» no tiene respuestas';
-      ids.add(q.id); orden.push(q);
+    const enEsta = new Set();
+    for (const [k, q] of (p.preguntas || []).entries()) {
+      if (!q || !idQ.test(q.id || '') || enEsta.has(q.id)) return 'Pregunta con identificador repetido o no válido: ' + ((q && q.id) || '?');
+      enEsta.add(q.id);
+      const e = validarPregunta(q); if (e) return e;
+      const c = jsonCanonico(q);
+      if (!canon.has(q.id)) { canon.set(q.id, c); orden.push(q); }
+      else if (canon.get(q.id) !== c) return '«' + q.texto + '» está en varias baterías con contenidos distintos: tiene que ser la misma';
+      if (!donde.has(q.id)) donde.set(q.id, []); donde.get(q.id).push([i, k]);
     }
   }
-  const idx = new Map(orden.map((q, i) => [q.id, i]));
+  for (const q of (d.banco || [])) {
+    if (!q || !idQ.test(q.id || '') || canon.has(q.id)) return 'Pregunta con identificador repetido o no válido: ' + ((q && q.id) || '?');
+    const e = validarPregunta(q); if (e) return e;
+    canon.set(q.id, jsonCanonico(q)); orden.push(q);
+  }
+  // Lo que se pregunta «solo si…» tiene que ir después de aquello de lo que depende, en cada batería en la que esté
+  const porId = new Map(orden.map(q => [q.id, q])), antes = (a, b) => a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
   for (const q of orden) for (let dp = q.dep; dp; dp = dp.y) {
-    const base = orden[idx.get(dp.pregunta)];
+    const base = porId.get(dp.pregunta);
     if (!base) return '«' + q.texto + '» depende de una pregunta que ya no existe';
-    if (idx.get(dp.pregunta) > idx.get(q.id)) return '«' + q.texto + '» depende de «' + base.texto + '», que va después';
+    const enB = donde.get(base.id) || [];
+    for (const pq of (donde.get(q.id) || [])) {
+      if (!enB.length) return '«' + q.texto + '» depende de «' + base.texto + '», que no está en ninguna batería';
+      if (!enB.some(pb => antes(pb, pq))) return '«' + q.texto + '» depende de «' + base.texto + '», que va después';
+    }
     if (!(dp.respuestas || []).every(r => (base.opciones || []).some(o => o.id === r))) return '«' + q.texto + '» depende de una respuesta que ya no existe';
   }
   // 13/11: tarifas: números positivos (o vacío)
@@ -13320,8 +13814,19 @@ function validarDefinicion(d) {
     for (const [g, c] of Object.entries(d.colores)) { if (!['base', 'cex', 'cadena', 'wallet', 'ingresos', 'aviso'].includes(g) || !c || typeof c !== 'object') return 'Los colores del mapa no son válidos';
       for (const m of ['claro', 'oscuro']) if (c[m] !== undefined && !/^#[0-9a-fA-F]{6}$/.test(c[m])) return 'El color «' + g + '» (' + m + ') no es válido'; } }
   // 16/11: logos de ejemplo de cada respuesta (claves del catálogo «Plataformas y logos»; máximo 12)
+  // 07/12 (Bernardo): además de plataformas sueltas, una categoría entera del catálogo («tipo:exchange»…): rotan todas las que tienen logo
   for (const q of orden) for (const o of (q.opciones || [])) { if (o.ejemplos === undefined || o.ejemplos === null) continue;
-    if (!Array.isArray(o.ejemplos) || o.ejemplos.length > 12 || o.ejemplos.some(k => typeof k !== 'string' || !/^[a-z0-9-]{1,60}$/.test(k)) || new Set(o.ejemplos).size !== o.ejemplos.length) return 'Los ejemplos de «' + (o.t || o.id) + '» no son válidos (máximo 12 plataformas del catálogo)'; }
+    if (!Array.isArray(o.ejemplos) || o.ejemplos.length > 12 || o.ejemplos.some(k => typeof k !== 'string' || !(/^[a-z0-9-]{1,60}$/.test(k) || /^tipo:(exchange|monedero|blockchain|empresa|herramienta|otro)$/.test(k))) || new Set(o.ejemplos).size !== o.ejemplos.length) return 'Los ejemplos de «' + (o.t || o.id) + '» no son válidos (máximo 12 plataformas del catálogo)'; }
+  // 07/12 (Bernardo): la letra de la pregunta y de cada respuesta (px) y dónde va el texto de cada respuesta
+  const ent = (v, a, b) => Number.isInteger(v) && v >= a && v <= b;
+  for (const q of orden) {
+    if (q.letra !== undefined && !ent(q.letra, 18, 56)) return 'La letra de «' + q.texto + '» no es válida (de 18 a 56 px)';
+    for (const o of (q.opciones || [])) {
+      if (o.letra !== undefined && !ent(o.letra, 12, 40)) return 'La letra de «' + (o.t || o.id) + '» no es válida (de 12 a 40 px)';
+      if (o.alinear !== undefined && !['izq', 'centro', 'der'].includes(o.alinear)) return 'El sitio del texto de «' + (o.t || o.id) + '» no es válido';
+      if (o.vertical !== undefined && !['arriba', 'centro', 'abajo'].includes(o.vertical)) return 'El sitio del texto de «' + (o.t || o.id) + '» no es válido';
+    }
+  }
   if (JSON.stringify(d).length > 400000) return 'La definición es demasiado grande';
   return null;
 }
@@ -13359,6 +13864,7 @@ function sinPrecios(def) {
   const quita = o => { if (o && typeof o === 'object') CAMPOS_PRECIO.forEach(k => { delete o[k]; }); return o; };
   const d = quita(JSON.parse(JSON.stringify(def)));
   (d.flujo || []).forEach(p => (p.preguntas || []).forEach(q => { quita(q); (q.opciones || []).forEach(quita); }));
+  (d.banco || []).forEach(q => { quita(q); (q.opciones || []).forEach(quita); });   // 06/12: las que no van en ninguna batería
   return d;
 }
 const numPrecio = v => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0; };
@@ -13411,7 +13917,7 @@ async function cuestionarioConFormulario(c) {
 /* ---------- Rutas ---------- */
 app.get('/api/formularios/:form', async (req, res) => {
   if (!FORMULARIOS.includes(req.params.form)) return res.status(404).json({ error: 'Formulario desconocido' });
-  try { res.set('Cache-Control', 'no-cache'); res.json(sinPrecios(await leerDefinicion(req.params.form))); }   // 13/11: sin tarifas (el cliente nunca ve cifras)
+  try { res.set('Cache-Control', 'no-cache'); const d = sinPrecios(await leerDefinicion(req.params.form)); if (d) delete d.banco; res.json(d); }   // 13/11: sin tarifas (el cliente nunca ve cifras); 06/12: sin las que no van en ninguna batería
   catch (e) { console.error('Formulario:', e.message); res.status(500).json({ error: 'No se pudo leer el formulario' }); }
 });
 app.get('/api/admin/formularios/:form', requiereSesionAsesor, async (req, res) => {
@@ -13462,6 +13968,7 @@ app.get('/api/admin/solicitudes-presupuesto/:id/estimacion', requiereSesionAseso
     est.servicios.forEach(s => { s.nombre = nombres.find(n => tipoServicioDeNombre(n) === s.tipo) || s.tipo; });
     est.hay_tarifas = !!(def.precios_base && Object.keys(def.precios_base).length);
     est.resumen_b2 = resumen2;
+    est.texto_libre = def.flujo.flatMap(b => b.preguntas || []).filter(q => q.tipo === 'texto').map(q => q.id);   // 09/12: las de texto libre: sin importe ni raya en «Propuestas pendientes»
     res.json(est);
   } catch (e) { console.error('Estimación:', e.message); res.status(500).json({ error: 'No se pudo calcular la estimación' }); }
 });
@@ -13512,14 +14019,26 @@ async function correoBateria(clienteId, fila, esRecordatorio) {
   const bat = def && def.flujo.find(p => p.id === fila.bateria); const n = bat ? bat.preguntas.length : 0;
   const asesor = await personaDeCliente(clienteId).catch(() => null), quien = asesor ? ESC_HTML(asesor.nombre) : 'Tu asesor';
   const enlace = SITE_URL ? `${SITE_URL}/area?login=1` : null;
-  const m = plantillaCorreo({
+  if (fila.bateria === 'anual') {   // 04/12 (Bernardo): la de cada año
+    const anio = fila.anio_fiscal || anioCampana().anio;
+    const ma = plantillaCorreo({ cli: [esRecordatorio ? 'preguntas_anio_2' : 'preguntas_anio', { nombre: c.nombre, asesor: asesor && asesor.nombre, 'año': String(anio), cuantas: String(n) }], titulo: esRecordatorio ? 'Tienes pendientes las preguntas de tu ' + anio : 'Unas preguntas sobre tu ' + anio,
+      parrafos: [c.nombre ? `Hola, ${ESC_HTML(c.nombre)}:` : 'Hola:',
+        `${quien} te ha preparado unas preguntas sobre tu ${anio} para tener listos tus impuestos.`,
+        `Ya están marcadas las plataformas que conocemos de otros años: solo tienes que quitar lo que ya no sea así y añadir lo nuevo. Son ${n} preguntas y se responden en un par de minutos desde tu área de cliente.`],
+      boton: enlace ? { texto: 'Responder ahora', url: enlace } : null });
+    const cn = await pool.getConnection();
+    try { await notificarCliente(cn, clienteId, 'documentos', () => enviarCorreo(c.correo, ma.asunto || (esRecordatorio ? 'Tienes pendientes las preguntas de tu ' + anio + ' en Acros' : 'Tu ' + anio + ' en Acros: unas preguntas rápidas'), ma.html, ma.texto, { desde: 'asesor' }), 'Acros: tienes unas preguntas sobre tu ' + anio + ' en tu área'); }
+    catch (e) { console.error('Correo de la batería de cada año no enviado:', e.message); } finally { cn.release(); }
+    return;
+  }
+  const m = plantillaCorreo({ cli: [esRecordatorio ? 'preguntas_2' : 'preguntas', { nombre: c.nombre, asesor: asesor && asesor.nombre }],
     titulo: esRecordatorio ? 'Tienes unas preguntas pendientes' : 'Unas preguntas para seguir con tu caso',
     parrafos: [c.nombre ? `Hola, ${ESC_HTML(c.nombre)}:` : 'Hola:',
       esRecordatorio ? `Te recordamos que ${quien === 'Tu asesor' ? 'tu asesor' : quien} está esperando tus respuestas para seguir con tu caso.` : `${quien} necesita que respondas unas preguntas para seguir con tu caso.`,
       (n === 1 ? 'Es una pregunta y se responde en un momento' : (n ? `Son ${n} preguntas y se` : 'Se') + ' responden en unos minutos') + ' desde tu área de cliente. Cuanto más sincero seas, más rápido y más barato será tu servicio.'],
     boton: enlace ? { texto: 'Responder ahora', url: enlace } : null });
   const conn = await pool.getConnection();
-  try { await notificarCliente(conn, clienteId, 'documentos', () => enviarCorreo(c.correo, esRecordatorio ? 'Tienes unas preguntas pendientes en Acros' : 'Unas preguntas para seguir con tu caso', m.html, m.texto, { desde: 'asesor' }), 'Acros: tienes unas preguntas pendientes en tu área'); }
+  try { await notificarCliente(conn, clienteId, 'documentos', () => enviarCorreo(c.correo, m.asunto || (esRecordatorio ? 'Tienes unas preguntas pendientes en Acros' : 'Unas preguntas para seguir con tu caso'), m.html, m.texto, { desde: 'asesor' }), 'Acros: tienes unas preguntas pendientes en tu área'); }
   catch (e) { console.error('Correo de batería no enviado:', e.message); } finally { conn.release(); }
 }
 // Panel: estado de las baterías de un cliente
@@ -13529,9 +14048,9 @@ app.get('/api/admin/clientes/:id/formularios', requiereSesionAsesor, async (req,
     const perm = await clientesPermitidos(req).catch(() => null); if (perm && !perm.has(id)) return res.status(403).json({ error: 'Este cliente no es tuyo' });
     const def = await leerDefinicion('cripto'), previas = await respuestasPreviasCliente(id);
     const [filas] = await pool.query('SELECT f.*, a.nombre AS enviada_por_nombre FROM formularios_cliente f LEFT JOIN asesores a ON a.id = f.enviada_por WHERE f.cliente_id = ? ORDER BY f.id', [id]);
-    const baterias = def.flujo.filter(p => p.tipo === 'bateria' && p.donde === 'area').map(p => ({ id: p.id, nombre: p.nombre, obligatoria: !!p.obligatoria, preguntas: p.preguntas.length }));
+    const camp = anioCampana(), baterias = def.flujo.filter(p => p.tipo === 'bateria' && p.donde === 'area').map(p => ({ id: p.id, nombre: p.nombre, obligatoria: !!p.obligatoria, preguntas: p.preguntas.length, anio: p.id === 'anual' ? camp.anio : undefined, en_campana: p.id === 'anual' ? camp.en_campana : undefined }));
     res.json({ formulario: 'cripto', baterias, b1: previas.b1 ? { resumen: previas.b1.resumen || [], fecha: previas.b1.fecha } : null,
-      envios: filas.map(f => ({ id: f.id, bateria: f.bateria, estado: f.estado, enviada_en: f.enviada_en, enviada_por: f.enviada_por_nombre, respondida_en: f.respondida_en, recordatorios: f.recordatorios, resumen: f.resumen ? JSON.parse(f.resumen) : null })) });
+      envios: filas.map(f => ({ id: f.id, bateria: f.bateria, anio: f.anio_fiscal || undefined, personalizada: f.preguntas ? (() => { try { return JSON.parse(f.preguntas).length; } catch (e) { return 1; } })() : undefined, estado: f.estado, enviada_en: f.enviada_en, enviada_por: f.enviada_por_nombre, respondida_en: f.respondida_en, recordatorios: f.recordatorios, resumen: f.resumen ? JSON.parse(f.resumen) : null })) });
   } catch (e) { console.error('Formularios del cliente:', e.message); res.status(500).json({ error: 'No se pudieron leer sus formularios' }); }
 });
 app.post('/api/admin/clientes/:id/formularios/:bateria/enviar', requiereSesionAsesor, async (req, res) => {
@@ -13542,13 +14061,22 @@ app.post('/api/admin/clientes/:id/formularios/:bateria/enviar', requiereSesionAs
     if (!bat) return res.status(404).json({ error: 'Esa batería no existe o no va en el Área' });
     if (!bat.preguntas.length) return res.status(400).json({ error: 'Esa batería aún no tiene preguntas' });
     if (bateria === 'b3') { const [[mf]] = await pool.query('SELECT COUNT(*) AS n FROM formularios_mapa WHERE cliente_id = ? AND metricas IS NOT NULL', [id]); if (!mf.n) return res.status(400).json({ error: 'Primero guarda su mapa final (lo que de verdad tenía y las cifras reales)' }); }
-    const [ya] = await pool.query("SELECT id, estado FROM formularios_cliente WHERE cliente_id = ? AND bateria = ? AND estado <> 'retirada' ORDER BY id DESC LIMIT 1", [id, bateria]);
-    if (ya.length && ya[0].estado === 'respondida') return res.status(409).json({ error: 'Ya la ha respondido' });
+    // 04/12: la de cada año, una por año (por defecto, el de la campaña)
+    const anio = bateria === 'anual' ? (Number((req.body || {}).anio) || anioCampana().anio) : null;
+    if (anio !== null && (anio < 2009 || anio > Number(hoyMadridISO().slice(0, 4)))) return res.status(400).json({ error: 'Año no válido' });
+    const [ya] = await pool.query("SELECT id, estado FROM formularios_cliente WHERE cliente_id = ? AND bateria = ? AND estado <> 'retirada'" + (anio !== null ? ' AND anio_fiscal = ' + anio : '') + ' ORDER BY id DESC LIMIT 1', [id, bateria]);
+    if (ya.length && ya[0].estado === 'respondida') return res.status(409).json({ error: anio !== null ? 'Ya ha respondido la de ' + anio : 'Ya la ha respondido' });
+    if (anio !== null && !ya.length) { const [b2] = await pool.query("SELECT 1 FROM formularios_cliente WHERE cliente_id = ? AND bateria = 'b2' AND estado = 'enviada' LIMIT 1", [id]); if (b2.length) return res.status(409).json({ error: 'Aún tiene pendiente la batería 2: con esa basta' }); }
+    // 05/12: sus preguntas, si el asesor las cambió en la vista previa (solo la de cada año y solo al mandarla, no al recordársela)
+    let propias = null;
+    if ((req.body || {}).preguntas !== undefined && !ya.length) { if (bateria !== 'anual') return res.status(400).json({ error: 'Solo la batería de cada año se puede cambiar para un cliente' });
+      const r = preguntasAnualCliente(def, req.body.preguntas); if (r.error) return res.status(400).json({ error: r.error });
+      if (JSON.stringify(r.preguntas) !== JSON.stringify(bat.preguntas)) propias = JSON.stringify(r.preguntas); }
     let fila;
-    if (ya.length) { await pool.query('UPDATE formularios_cliente SET recordatorios = recordatorios + 1, ultimo_recordatorio = NOW() WHERE id = ?', [ya[0].id]); fila = { id: ya[0].id, formulario: 'cripto', bateria, version: def.version }; }
-    else { const [r] = await pool.query('INSERT INTO formularios_cliente (cliente_id, formulario, bateria, version, enviada_por) VALUES (?, ?, ?, ?, ?)', [id, 'cripto', bateria, def.version, req.asesor.id]); fila = { id: r.insertId, formulario: 'cripto', bateria, version: def.version }; }
+    if (ya.length) { await pool.query('UPDATE formularios_cliente SET recordatorios = recordatorios + 1, ultimo_recordatorio = NOW() WHERE id = ?', [ya[0].id]); fila = { id: ya[0].id, formulario: 'cripto', bateria, version: def.version, anio_fiscal: anio }; }
+    else { const [r] = await pool.query('INSERT INTO formularios_cliente (cliente_id, formulario, bateria, version, enviada_por, anio_fiscal, preguntas) VALUES (?, ?, ?, ?, ?, ?, ?)', [id, 'cripto', bateria, def.version, req.asesor.id, anio, propias]); fila = { id: r.insertId, formulario: 'cripto', bateria, version: def.version, anio_fiscal: anio, preguntas: propias }; }
     correoBateria(id, fila, !!ya.length);
-    res.json({ ok: true, id: fila.id, reenviada: !!ya.length });
+    res.json({ ok: true, id: fila.id, reenviada: !!ya.length, anio: anio || undefined, personalizada: !!propias || undefined });
   } catch (e) { console.error('Enviar batería:', e.message); res.status(500).json({ error: 'No se pudo enviar' }); }
 });
 app.post('/api/admin/clientes/:id/formularios/:fid/retirar', requiereSesionAsesor, async (req, res) => {
@@ -13559,11 +14087,15 @@ app.post('/api/admin/clientes/:id/formularios/:fid/retirar', requiereSesionAseso
 // Área: preguntas pendientes y respuestas
 app.get('/api/clientes/formularios', requiereSesionCliente, async (req, res) => {
   try {
-    const [filas] = await pool.query("SELECT id, formulario, bateria, version, enviada_en FROM formularios_cliente WHERE cliente_id = ? AND estado = 'enviada' ORDER BY id", [req.cliente.id]);
+    const [filas] = await pool.query("SELECT id, formulario, bateria, version, enviada_en, anio_fiscal, preguntas FROM formularios_cliente WHERE cliente_id = ? AND estado = 'enviada' ORDER BY id", [req.cliente.id]);
     if (!filas.length) return res.json({ pendientes: [] });
     const previas = await respuestasPreviasCliente(req.cliente.id), defs = {};
-    for (const f of filas) defs[f.version] = defs[f.version] || sinPrecios(await leerDefinicion(f.formulario, f.version));   // 13/11: sin tarifas
-    res.json({ contexto: previas.respuestas, pendientes: filas.map(f => { const d = defs[f.version], b = d && d.flujo.find(p => p.id === f.bateria); return b ? { id: f.id, bateria: f.bateria, nombre: b.nombre, preguntas: b.preguntas.length, enviada_en: f.enviada_en, version: f.version } : null; }).filter(Boolean), definiciones: defs });
+    for (const f of filas) { if (!defs[f.version]) { defs[f.version] = sinPrecios(await leerDefinicion(f.formulario, f.version)); if (defs[f.version]) delete defs[f.version].banco; } }   // 13/11: sin tarifas; 06/12: sin las que no van en ninguna batería
+    const perfil = filas.some(f => f.bateria === 'anual') ? await perfilCripto(req.cliente.id) : null;   // 04/12
+    res.json({ contexto: previas.respuestas, pendientes: filas.map(f => { const d0 = defs[f.version], d = defConPreguntasPropias(d0, f), b = d && d.flujo.find(p => p.id === f.bateria); if (!b) return null;
+      const anual = f.bateria === 'anual', anio = anual ? (f.anio_fiscal || anioCampana().anio) : null;
+      return { id: f.id, bateria: f.bateria, nombre: anual ? 'Tu año ' + anio : b.nombre, preguntas: b.preguntas.length, enviada_en: f.enviada_en, version: f.version,
+        anio: anio || undefined, prefill: anual ? prefillAnual(perfil, b, anio) : undefined, def: d !== d0 ? d : undefined }; }).filter(Boolean), definiciones: defs });   // 05/12: «def», si sus preguntas son solo suyas
   } catch (e) { console.error('Formularios del Área:', e.message); res.status(500).json({ error: 'No se pudieron cargar tus preguntas' }); }
 });
 app.post('/api/clientes/formularios/:fid', requiereSesionCliente, async (req, res) => {
@@ -13573,11 +14105,13 @@ app.post('/api/clientes/formularios/:fid', requiereSesionCliente, async (req, re
     const [[f]] = await pool.query("SELECT * FROM formularios_cliente WHERE id = ? AND cliente_id = ? AND estado = 'enviada'", [fid, req.cliente.id]);
     if (!f) return res.status(404).json({ error: 'Estas preguntas ya están respondidas o no existen' });
     const limpio = {}; for (const [k, x] of Object.entries(resp)) if (/^[a-z0-9_-]{1,40}$/.test(k)) limpio[k] = Array.isArray(x) ? x.slice(0, 60).map(String) : String(x).slice(0, 2000);
-    const def = await leerDefinicion(f.formulario, f.version), previas = await respuestasPreviasCliente(req.cliente.id);
+    const def0 = await leerDefinicion(f.formulario, f.version), previas = await respuestasPreviasCliente(req.cliente.id);
+    const def = defConPreguntasPropias(def0, f);   // 05/12: con sus preguntas, si eran solo suyas
     const todo = Object.assign({}, previas.respuestas, limpio), resumen = (resumenRespuestas(def, f.bateria, todo) || []).filter(x => x.id in limpio);
     { const bat = def && def.flujo.find(x => x.id === f.bateria), vacia = v => v === undefined || v === null || v === '' || (Array.isArray(v) && !v.length);   // 26/11 (menor): antes valían vacías
       const hay = bat ? bat.preguntas.some(q => q.tipo !== 'texto' && !vacia(limpio[q.id])) : true;
       if (!hay) return res.status(400).json({ error: 'No has respondido ninguna pregunta' }); }
+    if (f.bateria === 'anual') resumen.forEach(x => { x.pregunta = conAnio(x.pregunta, f.anio_fiscal || anioCampana().anio); });   // 04/12: con su año
     await pool.query("UPDATE formularios_cliente SET estado = 'respondida', respuestas = ?, resumen = ?, respondida_en = NOW() WHERE id = ?", [JSON.stringify(limpio), JSON.stringify(resumen), fid]);
     if (!(await completarMedioCamino(req.cliente.id))) avisarCliente(req.cliente.id, '📝', 'ha respondido sus preguntas', 'Las tienes en su ficha, en «Preguntas».');   // 12/11
     res.json({ ok: true });
@@ -13649,7 +14183,7 @@ app.get('/api/clientes/mapa', requiereSesionCliente, async (req, res) => {
     const out = { definicion: sinPrecios(def) /* 26/11 (M5): el cliente nunca ve tarifas */, contratado_en: e.contratado_en, inicial: inicialLista ? e.inicial : null, falta: inicialLista ? null : (!e.previas.b1 || !e.respondidas.has('b2') ? 'preguntas' : 'pago') };
     // 19/11 (Vikn): el mapa de sus respuestas se ve SIEMPRE (pantalla «Gracias» y botoncito junto a su nombre en el Área), en cuanto ha
     // respondido las baterías 1 y 2, haya pagado o no.
-    if (e.previas.b1 && e.respondidas.has('b2')) out.vista = e.inicial;
+    if (e.previas.b1 && e.respondidas.has('b2')) out.vista = vistaConPerfil(e.inicial, await perfilCripto(req.cliente.id));   // 04/12: con su perfil
     if (inicialLista && e.correccion && e.metricas && e.b3) { const reales = realesDe(e.metricas, e.correccion); out.final = e.correccion; out.acertaste = { tuyas: e.b3, reales, metricas: e.metricas }; }
     else if (inicialLista && e.b3) out.esperando_final = true;
     res.json(out);
@@ -13822,7 +14356,7 @@ async function correoMedioCamino(solId, esRecordatorio) {
   await pool.execute('INSERT INTO tokens_acceso (cliente_id, token, expira_en) VALUES (?, ?, ?)', [s.cliente_id, token, aSQLDatetime(sumarDias(ahora(), DIAS_ENLACE_MC))]);
   if (!brevoActivo()) return false;
   const enlace = enlaceArea('area', token, 'acceso');
-  const m = plantillaCorreo({
+  const m = plantillaCorreo({ cli: [esRecordatorio ? 'medio_camino_2' : 'medio_camino', { nombre: s.nombre }],
     titulo: 'Termina tu solicitud',
     parrafos: [s.nombre ? `Hola, ${ESC_HTML(s.nombre)}:` : 'Hola:',
       esRecordatorio ? 'Tu solicitud de presupuesto sigue a medio camino: nos faltan unas pocas preguntas más para prepararlo.' : 'Gracias por tus respuestas. Para preparar tu presupuesto nos faltan unas pocas preguntas más.',
@@ -13830,7 +14364,7 @@ async function correoMedioCamino(solId, esRecordatorio) {
     boton: enlace ? { texto: 'Entrar y terminar mi solicitud', url: enlace } : null,
     nota: 'El enlace es personal y sirve durante ' + DIAS_ENLACE_MC + ' días. Si no has pedido tú este presupuesto, ignora este correo.',
   });
-  await enviarCorreo(s.correo, 'Termina tu solicitud de presupuesto en Acros', m.html, m.texto);
+  await enviarCorreo(s.correo, m.asunto || 'Termina tu solicitud de presupuesto en Acros', m.html, m.texto);
   return true;
 }
 // Tras guardar la solicitud: ¿va «a medio camino»? Devuelve true si sí (y entonces no se avisa aún al equipo)
@@ -13850,8 +14384,21 @@ async function iniciarMedioCamino(solId, datos, cuestionario) {
         [correo, String(datos.telefono || '').trim() || null, String(datos.nombre || '').trim().slice(0, 80) || null, String(datos.apellidos || '').trim().slice(0, 120) || null]);
       clienteId = c.insertId;
     }
-    const [pend] = await conn.execute("SELECT id FROM formularios_cliente WHERE cliente_id = ? AND formulario = ? AND bateria = ? AND estado = 'enviada'", [clienteId, def.formulario || v2.formulario, b2.id]);
-    if (!pend.length) await conn.execute("INSERT INTO formularios_cliente (cliente_id, formulario, bateria, version, estado) VALUES (?, ?, ?, ?, 'enviada')", [clienteId, def.formulario || v2.formulario, b2.id, def.version]);
+    // 04/12 (Bernardo): quien ya respondió la batería 2 (o una de cada año) no la repite: le llega la de cada año, ya rellena con su
+    // perfil cripto. Si ya respondió la de este año, no hay nada que preguntar: la solicitud va directa a «Nuevas solicitudes».
+    let anual = null;
+    if (ya.length && def.flujo.some(p => p.id === 'anual')) {
+      const [h] = await conn.execute("SELECT 1 FROM formularios_cliente WHERE cliente_id = ? AND bateria IN ('b2', 'anual') AND estado = 'respondida' LIMIT 1", [clienteId]);
+      if (h.length) anual = anioCampana().anio;
+    }
+    if (anual) {
+      const [pa] = await conn.execute("SELECT estado FROM formularios_cliente WHERE cliente_id = ? AND bateria = 'anual' AND anio_fiscal = ? AND estado <> 'retirada' ORDER BY id DESC LIMIT 1", [clienteId, anual]);
+      if (pa.length && pa[0].estado === 'respondida') { await conn.rollback(); return false; }
+      if (!pa.length) await conn.execute("INSERT INTO formularios_cliente (cliente_id, formulario, bateria, version, estado, anio_fiscal) VALUES (?, ?, 'anual', ?, 'enviada', ?)", [clienteId, def.formulario || v2.formulario, def.version, anual]);
+    } else {
+      const [pend] = await conn.execute("SELECT id FROM formularios_cliente WHERE cliente_id = ? AND formulario = ? AND bateria = ? AND estado = 'enviada'", [clienteId, def.formulario || v2.formulario, b2.id]);
+      if (!pend.length) await conn.execute("INSERT INTO formularios_cliente (cliente_id, formulario, bateria, version, estado) VALUES (?, ?, ?, ?, 'enviada')", [clienteId, def.formulario || v2.formulario, b2.id, def.version]);
+    }
     await conn.execute("UPDATE solicitudes_presupuesto SET fase = 'sin_cuenta', fase_en = NOW(), cliente_id = ? WHERE id = ?", [clienteId, solId]);
     await conn.commit();
   } catch (e) { await conn.rollback().catch(() => {}); console.error('A medio camino:', e.message); return false; }
@@ -13868,7 +14415,7 @@ async function marcarEntradaMedioCamino(clienteId) {
 async function completarMedioCamino(clienteId) {
   const [r] = await pool.query("UPDATE solicitudes_presupuesto SET fase = 'lista', fase_en = NOW() WHERE cliente_id = ? AND fase IN ('sin_cuenta', 'bateria2')", [clienteId]);
   if (!r.affectedRows) return false;
-  avisarCaptacion('📝 Nueva solicitud de presupuesto', 'Ha terminado sus preguntas: está en «Nuevas solicitudes» del panel, con las dos baterías.', { etiqueta: 'memo' });
+  avisarCaptacion('📝 Nueva solicitud de presupuesto', 'Ha terminado sus preguntas: está en «Nuevas solicitudes» del panel, con sus respuestas.', { etiqueta: 'memo' });
   return true;
 }
 // Recordatorios (2, 5 y 10 días, con enlace nuevo) y, dos días después del último, aviso al equipo
@@ -13922,6 +14469,330 @@ accionMC('recuperar', async s => {
   await pool.query('UPDATE solicitudes_presupuesto SET fase = ?, fase_en = NOW(), mc_descartada_por = NULL WHERE id = ?', [s.entro_en ? 'bateria2' : 'sin_cuenta', s.id]);
 });
 
+// ================================================================
+// PERFIL CRIPTO DEL CLIENTE Y BATERÍA DE CADA AÑO (04/12/2026, Bernardo)
+// Lo que sabemos de sus criptos (exchanges, wallets, redes y desde qué año tiene), para no preguntarle lo mismo cada año.
+// No se guarda «hecho»: se calcula cada vez, en orden de fecha, con
+//   · sus respuestas (batería 1 de la web, batería 2 y las de cada año),
+//   · el cierre del expediente (lo que de verdad tenía: manda sobre lo que contestó),
+//   · lo que cambia él en «Mi información cripto» (Área), lo que cambia su asesor (ficha → «Preguntas»)
+//   · y lo que proponen los archivos que sube (un exchange que no teníamos: el asesor lo añade o lo descarta).
+// Quitar algo no lo borra: queda «ya no lo usa desde…», y su historial sigue en la ficha.
+// Cada cliente ve y cambia solo lo suyo (sesión de cliente); en el panel, solo los clientes que el asesor puede ver.
+// ================================================================
+const PERFIL_CATS = ['exchanges', 'wallets', 'redes'];
+const PERFIL_PREG = { exchanges: 'exchanges', wallets: 'wallets', redes: 'redes', a_exchanges: 'exchanges', a_wallets: 'wallets', a_redes: 'redes' };
+const PERFIL_NOMBRE_CAT = { exchanges: 'exchanges y apps', wallets: 'wallets', redes: 'redes' };
+const PERFIL_ANIO_MIN = 2009;
+const PERFIL_CAMBIOS_DIA = 200;   // freno: cambios del cliente al día
+async function prepararPerfilCripto() {
+  await pool.query(`CREATE TABLE IF NOT EXISTS perfil_cripto_cambios (
+    id INT AUTO_INCREMENT PRIMARY KEY, cliente_id INT NOT NULL, quien VARCHAR(10) NOT NULL, asesor_id INT NULL,
+    accion VARCHAR(12) NOT NULL, campo VARCHAR(12) NOT NULL, valor VARCHAR(90) NOT NULL, detalle VARCHAR(220) NULL,
+    creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY ix_pcc_cliente (cliente_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  await pool.query('CREATE TABLE IF NOT EXISTS perfil_cripto_visto (cliente_id INT PRIMARY KEY, visto_en DATETIME NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+  await agregaColumnaSiFalta('formularios_cliente', '`anio_fiscal`', 'SMALLINT NULL');   // la batería de cada año: por qué año pregunta
+  await agregaColumnaSiFalta('formularios_cliente', '`preguntas`', 'MEDIUMTEXT NULL');   // 05/12: sus preguntas, si el asesor las cambió al previsualizar
+}
+const perfilNorm = t => String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '');
+const perfilDia = d => { const x = d ? new Date(d) : new Date(); return isNaN(x) ? hoyMadridISO() : x.toISOString().slice(0, 10); };
+const perfilAnioDe = d => Number(perfilDia(d).slice(0, 4));
+const perfilLimpiar = t => String(t || '').replace(/[<>"'`\\]/g, '').replace(/\s+/g, ' ').trim().slice(0, 60);
+// Las respuestas posibles de cada parte (las de la batería 2, como estén en el editor), sin «Otros»
+function opcionesPerfil(def) {
+  const qs = def ? def.flujo.flatMap(p => p.preguntas || []) : [], out = {};
+  PERFIL_CATS.forEach(c => { const q = qs.find(x => x.id === c) || qs.find(x => x.perfil === c);
+    out[c] = q ? (q.opciones || []).filter(o => !/^otr/.test(o.id) && o.t).map(o => ({ id: o.id, t: o.t, mas: !!o.mas })) : []; });
+  return out;
+}
+const nombrePlat = (op, c, id) => /^x:/.test(id) ? id.slice(2) : ((op[c] || []).find(o => o.id === id) || {}).t || String(id).replace(/-/g, ' ').replace(/^./, x => x.toUpperCase());
+// Un nombre escrito («bybit», «Crypto.com», «Huobi»…) → su respuesta de la lista (o del catálogo); si no está y se permite, «x:Nombre»
+async function idDePlataforma(op, c, valor, soloConocidas) {
+  const v = String(valor || '').trim(); if (!v) return null;
+  const lista = op[c] || []; if (lista.some(o => o.id === v)) return v;
+  const nombre = perfilLimpiar(v), n = perfilNorm(nombre); if (!n) return null;
+  let o = lista.find(x => perfilNorm(x.t) === n || perfilNorm(x.id) === n);
+  if (!o) { const p = await plataformaDeNombre(nombre).catch(() => null); if (p) o = lista.find(x => x.id === p.clave || perfilNorm(x.t) === perfilNorm(p.nombre)); }
+  if (o) return o.id;
+  return soloConocidas ? null : 'x:' + nombre;
+}
+function perfilAplicar(P, c, ids, f, anioUso, fuente) {
+  const lista = P.plataformas[c]; if (!lista) return;
+  (Array.isArray(ids) ? ids : [ids]).forEach(id => { id = String(id || ''); if (!id || /^otr/.test(id)) return;
+    let it = lista.find(x => x.id === id);
+    if (!it) { it = { id, alta: perfilDia(f), ultimo: anioUso || 0, baja: null, fuente }; lista.push(it); }
+    else { if (it.baja) { it.baja = null; it.baja_quien = null; } it.ultimo = Math.max(it.ultimo || 0, anioUso || 0); }
+    P.propuestas = P.propuestas.filter(p => !(p.campo === c && p.valor === id)); });
+}
+// El perfil de un cliente, calculado en orden de fecha
+async function perfilCripto(clienteId) {
+  const previas = await respuestasPreviasCliente(clienteId), ev = [];
+  if (previas.b1) ev.push({ f: new Date(previas.b1.fecha || 0), tipo: 'b1', r: previas.b1.respuestas || {} });
+  const [bs] = await pool.query("SELECT bateria, respuestas, respondida_en, anio_fiscal FROM formularios_cliente WHERE cliente_id = ? AND estado = 'respondida'", [clienteId]);
+  bs.forEach(b => { let r = {}; try { r = JSON.parse(b.respuestas || '{}'); } catch (e) {} ev.push({ f: new Date(b.respondida_en || 0), tipo: 'bateria', bateria: b.bateria, anio: b.anio_fiscal, r }); });
+  const [ms] = await pool.query('SELECT correccion, guardado_en FROM formularios_mapa WHERE cliente_id = ?', [clienteId]);
+  if (ms.length && ms[0].correccion) { try { ev.push({ f: new Date(ms[0].guardado_en || 0), tipo: 'cierre', r: JSON.parse(ms[0].correccion) }); } catch (e) {} }
+  const [cs] = await pool.query('SELECT c.*, a.nombre AS asesor_nombre FROM perfil_cripto_cambios c LEFT JOIN asesores a ON a.id = c.asesor_id WHERE c.cliente_id = ? ORDER BY c.id', [clienteId]);
+  cs.forEach(x => ev.push({ f: new Date(x.creado_en || 0), tipo: 'cambio', x }));
+  ev.sort((a, b) => a.f - b.f);
+  const P = { anio: null, plataformas: { exchanges: [], wallets: [], redes: [] }, propuestas: [], descartadas: new Set(), cambios: cs };
+  for (const e of ev) {
+    if (e.tipo === 'b1' || e.tipo === 'bateria') {
+      if (e.r.anio && /^\d{4}$/.test(String(e.r.anio))) P.anio = String(e.r.anio);
+      const uso = e.tipo === 'bateria' && e.bateria === 'anual' ? (e.anio || perfilAnioDe(e.f) - 1) : perfilAnioDe(e.f) - 1;
+      for (const [k, v] of Object.entries(e.r)) { const c = PERFIL_PREG[k]; if (c && Array.isArray(v)) perfilAplicar(P, c, v, e.f, uso, 'bateria'); }
+    } else if (e.tipo === 'cierre') {
+      // lo que de verdad tenía: se añade lo que faltaba y se quita lo que contestó y no era así (lo de antes del cierre)
+      for (const c of PERFIL_CATS) { if (!Array.isArray(e.r[c])) continue; const bien = new Set(e.r[c].map(String));
+        perfilAplicar(P, c, e.r[c], e.f, perfilAnioDe(e.f) - 1, 'cierre');
+        P.plataformas[c] = P.plataformas[c].filter(x => !(x.fuente === 'bateria' && x.alta <= perfilDia(e.f) && !bien.has(x.id))); }
+    } else {
+      const x = e.x, c = x.campo;
+      if (x.accion === 'anio') P.anio = x.valor;
+      else if (x.accion === 'alta') perfilAplicar(P, c, [x.valor], e.f, perfilAnioDe(e.f), x.quien);
+      else if (x.accion === 'baja') { const it = (P.plataformas[c] || []).find(y => y.id === x.valor && !y.baja); if (it) { it.baja = perfilDia(e.f); it.baja_quien = x.quien; } }
+      else if (x.accion === 'propuesta') {
+        const activo = (P.plataformas[c] || []).some(y => y.id === x.valor && !y.baja);
+        if (!activo && !P.descartadas.has(c + ':' + x.valor) && !P.propuestas.some(p => p.campo === c && p.valor === x.valor)) P.propuestas.push({ campo: c, valor: x.valor, detalle: x.detalle || '', fecha: x.creado_en });
+      } else if (x.accion === 'descartar') { P.propuestas = P.propuestas.filter(p => !(p.campo === c && p.valor === x.valor)); P.descartadas.add(c + ':' + x.valor); }
+    }
+  }
+  return P;
+}
+// La batería de cada año, ya rellena: lo que usó el año anterior (o lo que nos ha dicho después) y, en «dónde», si tiene wallets o redes
+function prefillAnual(P, bat, anio) {
+  if (!P || !bat) return {};
+  const out = {}, activos = c => (P.plataformas[c] || []).filter(x => !x.baja && (x.ultimo || 0) >= anio - 1).map(x => x.id);
+  (bat.preguntas || []).forEach(q => { const c = q.perfil || PERFIL_PREG[q.id];
+    if (PERFIL_CATS.includes(c)) { const ids = activos(c).filter(id => (q.opciones || []).some(o => o.id === id)); if (ids.length) out[q.id] = ids; }
+    else if (c === 'donde') { const ops = (q.opciones || []).map(o => o.id), w = activos('wallets').length + activos('redes').length, e = activos('exchanges').length;
+      if (w && ops.includes('wallet')) out[q.id] = 'wallet'; else if (e && ops.includes('cex')) out[q.id] = 'cex'; } });
+  return out;
+}
+// El mapa que ve el cliente: sus respuestas, con su perfil de ahora (si cambia su información cripto, cambia su mapa)
+function vistaConPerfil(inicial, P) {
+  if (!P) return inicial;
+  const v = Object.assign({}, inicial || {});
+  PERFIL_CATS.forEach(c => { const act = (P.plataformas[c] || []).filter(x => !x.baja).map(x => x.id); if (act.length || v[c]) v[c] = act; });
+  if (P.anio) v.anio = P.anio;
+  if (((v.wallets || []).length || (v.redes || []).length) && v.donde !== 'wallet') v.donde = 'wallet';
+  return v;
+}
+function textoCambioPerfil(op, x) {
+  const n = x.campo === 'anio' ? '' : nombrePlat(op, x.campo, x.valor);
+  return { alta: 'Añadió ' + n + (x.detalle ? ' (' + x.detalle + ')' : ''), baja: 'Quitó ' + n + ' (ya no lo usa)', anio: 'Cambió a ' + x.valor + ' el año en que empezó con criptos', propuesta: 'Propone ' + n, descartar: 'Descartó ' + n + ' (lo proponía un archivo)' }[x.accion] || x.accion;
+}
+async function asesorDeClienteBreve(clienteId) {
+  const q = await personaDeCliente(clienteId).catch(() => null);
+  return q ? { nombre: String(q.nombre || '').split(' ')[0], genero: q.genero || null } : null;
+}
+// Lo que ve el cliente: lo que está en uso, con nombre
+async function perfilParaCliente(clienteId) {
+  const def = await leerDefinicion('cripto'), op = opcionesPerfil(def), P = await perfilCripto(clienteId);
+  return { anio: P.anio, anio_max: Number(hoyMadridISO().slice(0, 4)), anio_min: PERFIL_ANIO_MIN, opciones: op, asesor: await asesorDeClienteBreve(clienteId),
+    plataformas: Object.fromEntries(PERFIL_CATS.map(c => [c, P.plataformas[c].filter(x => !x.baja).map(x => ({ id: x.id, t: nombrePlat(op, c, x.id) }))])) };
+}
+// Lo que ve el asesor: todo, con fechas, de dónde viene, lo propuesto por archivos y los cambios
+async function perfilParaPanel(clienteId) {
+  const def = await leerDefinicion('cripto'), op = opcionesPerfil(def), P = await perfilCripto(clienteId);
+  const [[v]] = await pool.query('SELECT MAX(visto_en) AS visto_en FROM perfil_cripto_visto WHERE cliente_id = ?', [clienteId]);
+  const visto = v && v.visto_en ? new Date(v.visto_en) : null;
+  const sinVer = P.cambios.filter(x => ['cliente', 'archivo'].includes(x.quien) && (!visto || new Date(x.creado_en) > visto)).length;
+  const quien = x => x.quien === 'cliente' ? 'El cliente' : x.quien === 'archivo' ? (x.detalle ? 'Su archivo «' + x.detalle + '»' : 'Un archivo suyo') : (x.asesor_nombre || 'Su asesor');
+  return { anio: P.anio, anio_max: Number(hoyMadridISO().slice(0, 4)), anio_min: PERFIL_ANIO_MIN, opciones: op, sin_ver: sinVer,
+    plataformas: Object.fromEntries(PERFIL_CATS.map(c => [c, P.plataformas[c].map(x => ({ id: x.id, t: nombrePlat(op, c, x.id), alta: x.alta, ultimo: x.ultimo || null, baja: x.baja, fuente: x.fuente }))])),
+    propuestas: P.propuestas.map(p => ({ campo: p.campo, valor: p.valor, t: nombrePlat(op, p.campo, p.valor), detalle: p.detalle, fecha: p.fecha })),
+    historial: P.cambios.slice(-40).reverse().map(x => ({ fecha: x.creado_en, quien: quien(x), texto: textoCambioPerfil(op, x), nuevo: ['cliente', 'archivo'].includes(x.quien) && (!visto || new Date(x.creado_en) > visto) })) };
+}
+// Un cambio pedido (por el cliente o por el asesor): qué se guarda exactamente, o por qué no
+async function cambioPerfil(clienteId, op, b, delAsesor) {
+  const accion = String(b.accion || ''), campo = String(b.campo || '');
+  if (accion === 'anio') {
+    const y = Number(b.valor), max = Number(hoyMadridISO().slice(0, 4));
+    if (!Number.isInteger(y) || y < PERFIL_ANIO_MIN || y > max) return { error: 'Elige un año entre ' + PERFIL_ANIO_MIN + ' y ' + max };
+    const P = await perfilCripto(clienteId); if (P.anio === String(y)) return { nada: true };
+    return { accion: 'anio', campo: 'anio', valor: String(y) };
+  }
+  const acciones = delAsesor ? ['alta', 'baja', 'descartar'] : ['alta', 'baja'];
+  if (!acciones.includes(accion)) return { error: 'Acción no válida' };
+  if (!PERFIL_CATS.includes(campo)) return { error: 'Parte no válida' };
+  const P = await perfilCripto(clienteId), activo = id => (P.plataformas[campo] || []).some(x => x.id === id && !x.baja);
+  if (accion === 'alta') {
+    const id = await idDePlataforma(op, campo, b.valor, false); if (!id) return { error: 'Escribe el nombre' };
+    if (activo(id)) return { nada: true };
+    return { accion, campo, valor: id.slice(0, 90), detalle: delAsesor && b.de_archivo ? 'propuesta de un archivo' : null };
+  }
+  const id = String(b.valor || '');
+  if (accion === 'baja') return activo(id) ? { accion, campo, valor: id } : { nada: true };
+  return P.propuestas.some(p => p.campo === campo && p.valor === id) ? { accion, campo, valor: id } : { nada: true };   // descartar
+}
+
+// ---- Área: «Mi información cripto» ----
+app.get('/api/clientes/perfil-cripto', requiereSesionCliente, async (req, res) => {
+  try { res.json(await perfilParaCliente(req.cliente.id)); }
+  catch (e) { console.error('Perfil cripto (Área):', e.message); res.status(500).json({ error: 'No se pudo cargar tu información cripto' }); }
+});
+app.post('/api/clientes/perfil-cripto', requiereSesionCliente, async (req, res) => {
+  const id = req.cliente.id;
+  try {
+    const [[hoy]] = await pool.query("SELECT COUNT(*) AS n FROM perfil_cripto_cambios WHERE cliente_id = ? AND quien = 'cliente' AND creado_en >= NOW() - INTERVAL 1 DAY", [id]);
+    if (hoy.n >= PERFIL_CAMBIOS_DIA) return res.status(429).json({ error: 'Has hecho muchos cambios hoy. Si necesitas más, escribe a tu asesor.' });
+    const op = opcionesPerfil(await leerDefinicion('cripto')), v = await cambioPerfil(id, op, req.body || {}, false);
+    if (v.error) return res.status(400).json({ error: v.error });
+    if (!v.nada) {
+      const [[ult]] = await pool.query("SELECT MAX(creado_en) AS f FROM perfil_cripto_cambios WHERE cliente_id = ? AND quien = 'cliente'", [id]);
+      await pool.query("INSERT INTO perfil_cripto_cambios (cliente_id, quien, accion, campo, valor) VALUES (?, 'cliente', ?, ?, ?)", [id, v.accion, v.campo, v.valor]);
+      // a su asesor le llega un aviso (como mucho uno cada 15 minutos, para no llenarle el móvil si cambia varias cosas seguidas)
+      if (!ult.f || Date.now() - new Date(ult.f).getTime() > 15 * 60000) avisarCliente(id, '📝', 'ha cambiado su información cripto', textoCambioPerfil(op, v) + '. Lo tienes en su ficha, en «Preguntas».', { etiqueta: 'memo' });
+    }
+    res.json(await perfilParaCliente(id));
+  } catch (e) { console.error('Perfil cripto (cambio del cliente):', e.message); res.status(500).json({ error: 'No se pudo guardar el cambio' }); }
+});
+// ---- Panel: ficha → «Preguntas» → «Perfil cripto» ----
+async function perfilPermitido(req, res) {
+  const id = Number(req.params.id), perm = await clientesPermitidos(req).catch(() => new Set());
+  if (perm && !perm.has(id)) { res.status(403).json({ error: 'Este cliente no es tuyo' }); return null; }
+  const [[c]] = await pool.query('SELECT id FROM clientes WHERE id = ?', [id]); if (!c) { res.status(404).json({ error: 'No existe ese cliente' }); return null; }
+  return id;
+}
+app.get('/api/admin/clientes/:id(\\d+)/perfil-cripto', requiereSesionAsesor, async (req, res) => {
+  try { const id = await perfilPermitido(req, res); if (id) res.json(await perfilParaPanel(id)); }
+  catch (e) { console.error('Perfil cripto (panel):', e.message); res.status(500).json({ error: 'No se pudo leer su perfil cripto' }); }
+});
+app.post('/api/admin/clientes/:id(\\d+)/perfil-cripto', requiereSesionAsesor, async (req, res) => {
+  try {
+    const id = await perfilPermitido(req, res); if (!id) return;
+    const b = req.body || {};
+    if (b.accion === 'visto') { await pool.query('INSERT INTO perfil_cripto_visto (cliente_id, visto_en) VALUES (?, NOW()) ON DUPLICATE KEY UPDATE visto_en = NOW()', [id]); return res.json(await perfilParaPanel(id)); }
+    const op = opcionesPerfil(await leerDefinicion('cripto')), v = await cambioPerfil(id, op, b, true);
+    if (v.error) return res.status(400).json({ error: v.error });
+    if (!v.nada) await pool.query("INSERT INTO perfil_cripto_cambios (cliente_id, quien, asesor_id, accion, campo, valor, detalle) VALUES (?, 'asesor', ?, ?, ?, ?, ?)", [id, req.asesor.id, v.accion, v.campo, v.valor, v.detalle || null]);
+    res.json(await perfilParaPanel(id));
+  } catch (e) { console.error('Perfil cripto (cambio del asesor):', e.message); res.status(500).json({ error: 'No se pudo guardar el cambio' }); }
+});
+// ---- Un archivo de una plataforma que no teníamos: se le propone al asesor (no se añade sola) ----
+async function proponerPlataformaDeArchivo(clienteId, entidad, tipoDoc, nombreDoc) {
+  const ent = perfilLimpiar(entidad); if (!ent || (tipoDoc && !['exchange', 'wallet'].includes(tipoDoc))) return false;
+  const def = await leerDefinicion('cripto'); if (!def) return false;
+  const op = opcionesPerfil(def), cats = tipoDoc === 'wallet' ? ['wallets'] : tipoDoc === 'exchange' ? ['exchanges'] : ['exchanges', 'wallets'];
+  let hit = null; for (const c of cats) { const id = await idDePlataforma(op, c, ent, true); if (id) { hit = { campo: c, valor: id }; break; } }
+  if (!hit) return false;
+  const P = await perfilCripto(clienteId);
+  if ((P.plataformas[hit.campo] || []).some(x => x.id === hit.valor && !x.baja) || P.descartadas.has(hit.campo + ':' + hit.valor) || P.propuestas.some(p => p.campo === hit.campo && p.valor === hit.valor)) return false;
+  await pool.query("INSERT INTO perfil_cripto_cambios (cliente_id, quien, accion, campo, valor, detalle) VALUES (?, 'archivo', 'propuesta', ?, ?, ?)", [clienteId, hit.campo, hit.valor, perfilLimpiar(nombreDoc).slice(0, 200) || null]);
+  avisarCliente(clienteId, '📄', 'ha subido un archivo de una plataforma nueva', nombrePlat(op, hit.campo, hit.valor) + ' no estaba en su información cripto: añádela desde su ficha, en «Preguntas».', { etiqueta: 'page_facing_up' });
+  return true;
+}
+// ---- La batería de cada año ----
+async function enviarAnual(clienteId, anio, asesorId) {
+  const def = await leerDefinicion('cripto'); if (!def || !def.flujo.some(p => p.id === 'anual')) return null;
+  const [r] = await pool.query("INSERT INTO formularios_cliente (cliente_id, formulario, bateria, version, enviada_por, anio_fiscal) VALUES (?, 'cripto', 'anual', ?, ?, ?)", [clienteId, def.version, asesorId || null, anio]);
+  const fila = { id: r.insertId, formulario: 'cripto', bateria: 'anual', version: def.version, anio_fiscal: anio };
+  correoBateria(clienteId, fila, false).catch(e => console.error('Correo de la batería de cada año:', e.message));
+  return fila;
+}
+// La campaña: clientes del año pasado (con algún servicio de ese ejercicio) que aún no tienen la batería de este año
+async function candidatosCampana(req, anio) {
+  const perm = await clientesPermitidos(req).catch(() => new Set());
+  const [f] = await pool.query(`SELECT DISTINCT c.id, c.nombre, c.apellidos, c.correo, c.codigo FROM servicios_cliente s JOIN clientes c ON c.id = s.cliente_id
+     WHERE s.ejercicio_desde <= ? AND s.ejercicio_hasta >= ? AND s.estado <> 'cerrado_sin_respuesta'
+       AND NOT EXISTS (SELECT 1 FROM formularios_cliente f WHERE f.cliente_id = c.id AND f.bateria = 'anual' AND f.anio_fiscal = ? AND f.estado <> 'retirada')
+       AND NOT EXISTS (SELECT 1 FROM formularios_cliente f WHERE f.cliente_id = c.id AND f.bateria = 'b2' AND f.estado = 'enviada')
+     ORDER BY c.nombre, c.apellidos, c.id`, [anio - 1, anio - 1, anio]);
+  return f.filter(x => !perm || perm.has(x.id));
+}
+app.get('/api/admin/formularios/anual/campana', requiereSesionAsesor, async (req, res) => {
+  try {
+    const camp = anioCampana(), def = await leerDefinicion('cripto'), hay = !!(def && def.flujo.some(p => p.id === 'anual'));
+    const lista = camp.en_campana && hay ? await candidatosCampana(req, camp.anio) : [];
+    res.json({ anio: camp.anio, en_campana: camp.en_campana && hay, clientes: lista.map(x => ({ id: x.id, codigo: x.codigo || null, nombre: [x.nombre, x.apellidos].filter(Boolean).join(' ') || x.correo || 'Cliente' })) });
+  } catch (e) { console.error('Campaña (batería de cada año):', e.message); res.status(500).json({ error: 'No se pudo leer la campaña' }); }
+});
+app.post('/api/admin/formularios/anual/enviar-todos', requiereSesionAsesor, async (req, res) => {
+  try {
+    const b = req.body || {}, camp = anioCampana(), anio = Number(b.anio) || camp.anio;
+    if (anio < PERFIL_ANIO_MIN || anio > Number(hoyMadridISO().slice(0, 4))) return res.status(400).json({ error: 'Año no válido' });
+    const ids = (Array.isArray(b.clientes) ? b.clientes : []).map(Number).filter(n => Number.isInteger(n) && n > 0).slice(0, 3000);
+    if (!ids.length) return res.status(400).json({ error: 'No hay clientes a los que mandarla' });
+    const validos = new Set((await candidatosCampana(req, anio)).map(x => x.id));   // solo los suyos y solo si aún no la tienen
+    let n = 0;
+    for (const id of ids) { if (!validos.has(id)) continue; if (await enviarAnual(id, anio, req.asesor.id)) n++; }
+    res.json({ ok: true, enviadas: n, anio });
+  } catch (e) { console.error('Campaña (mandar a todos):', e.message); res.status(500).json({ error: 'No se pudieron mandar' }); }
+});
+
+// ================================================================
+// 05/12 (Bernardo): «Previsualizar» antes de mandar la batería de cada año. Se ve su caso (perfil cripto, lo que le hicimos,
+// lo último que contestó) y sus preguntas, que se pueden quitar, cambiar de texto o añadir (de otras baterías o escritas
+// a mano). Lo cambiado vale SOLO para ese cliente y ese año: se guarda con el envío (formularios_cliente.preguntas) y la
+// batería de siempre (Automatizaciones → Formularios) no cambia.
+// ================================================================
+const ANUAL_MAX_PREGUNTAS = 30;
+const limpiaPreguntaAnual = (q, id) => { const c = QUITAR_PRECIOS(JSON.parse(JSON.stringify(q))); delete c.dep; delete c.imgs; delete c.imgs_temporada; c.id = id; return c; };
+// Las de otras baterías que se pueden añadir. Van con «a_» delante para que su respuesta no pise la de la batería original.
+// 06/12 (Bernardo): solo las de «Preguntas» (las de las baterías y las que no van en ninguna), nada escrito a mano.
+function bancoAnual(def, bat) {
+  const ya = new Set(bat.preguntas.map(q => q.id)), out = [];
+  const poner = (q, de) => { const id = /^a_/.test(q.id) ? q.id : 'a_' + q.id; if (ya.has(q.id) || ya.has(id) || out.some(x => x.id === id)) return; out.push(Object.assign(limpiaPreguntaAnual(q, id), { _de: de })); };
+  for (const p of def.flujo) {
+    if (p.tipo !== 'bateria' || p.id === 'anual' || p.id === 'b3') continue;   // b3 es el juego del cierre («¿Acertaste?»)
+    for (const q of (p.preguntas || [])) poner(q, p.nombre);
+  }
+  (def.banco || []).forEach(q => poner(q, 'Sin batería'));
+  return out;
+}
+// Rehace en el servidor la lista que manda el panel: nada de lo que llega se usa tal cual salvo el texto (y las preguntas nuevas, limpias)
+function preguntasAnualCliente(def, lista) {
+  const bat = def && def.flujo.find(p => p.id === 'anual'); if (!bat) return { error: 'La batería de cada año no existe' };
+  if (!Array.isArray(lista) || !lista.length) return { error: 'Tiene que quedar al menos una pregunta' };
+  if (lista.length > ANUAL_MAX_PREGUNTAS) return { error: 'Como mucho ' + ANUAL_MAX_PREGUNTAS + ' preguntas' };
+  const base = new Map(bat.preguntas.map(q => [q.id, q])), banco = new Map(bancoAnual(def, bat).map(q => [q.id, q])), out = [], ids = new Set();
+  const txt = (v, n) => String(v == null ? '' : v).replace(/[<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, n);
+  for (const x of lista) {
+    if (!x || typeof x !== 'object') return { error: 'Hay una pregunta que no es válida' };
+    const id = String(x.id || ''); if (ids.has(id)) return { error: 'Hay una pregunta repetida' };
+    let q;
+    if (base.has(id)) q = JSON.parse(JSON.stringify(base.get(id)));
+    else if (banco.has(id)) { q = JSON.parse(JSON.stringify(banco.get(id))); delete q._de; }
+    else if (/^n_[a-z0-9]{1,20}$/.test(id)) return { error: 'Las preguntas se crean en «Preguntas» (Automatizaciones): crea allí la nueva y añádela desde la lista' };   // 06/12 (Bernardo)
+    else return { error: 'Una de las preguntas ya no existe en el formulario: cierra la vista previa y ábrela otra vez' };
+    if (x.texto !== undefined && txt(x.texto, 300) !== q.texto) return { error: 'El texto de una pregunta se cambia en «Preguntas» (Automatizaciones), no para un cliente' };   // 06/12 (Bernardo)
+    ids.add(id); out.push(q);
+  }
+  // Si quitó la pregunta de la que dependía otra (p. ej. «¿Dónde…?» de las wallets), esa se pregunta siempre
+  const pos = new Map(out.map((q, i) => [q.id, i]));
+  out.forEach((q, i) => { for (let dp = q.dep; dp; dp = dp.y) if (!(pos.has(dp.pregunta) && pos.get(dp.pregunta) < i)) { delete q.dep; break; } });
+  return { preguntas: out };
+}
+// La definición con las preguntas propias de ese envío (si las tiene): una copia, nunca la original
+function defConPreguntasPropias(def, f) {
+  if (!def || !f || !f.preguntas) return def;
+  let pr; try { pr = JSON.parse(f.preguntas); } catch (e) { return def; } if (!Array.isArray(pr) || !pr.length) return def;
+  return Object.assign({}, def, { flujo: def.flujo.map(p => p.id === f.bateria ? Object.assign({}, p, { preguntas: pr }) : p) });
+}
+const SERVICIO_PREVIA = 'SELECT servicio, tipo, ejercicio_desde, ejercicio_hasta, estado FROM servicios_cliente WHERE cliente_id = ? ORDER BY ejercicio_hasta DESC, id DESC LIMIT 12';
+app.get('/api/admin/clientes/:id(\\d+)/formularios/anual/previa', requiereSesionAsesor, async (req, res) => {
+  try {
+    const id = await perfilPermitido(req, res); if (!id) return;
+    const anio = Number(req.query.anio) || anioCampana().anio;
+    if (!(anio >= PERFIL_ANIO_MIN && anio <= Number(hoyMadridISO().slice(0, 4)))) return res.status(400).json({ error: 'Año no válido' });
+    const def = sinPrecios(await leerDefinicion('cripto')), bat = def && def.flujo.find(p => p.id === 'anual');
+    if (!bat) return res.status(404).json({ error: 'La batería de cada año no existe' });
+    const [[c]] = await pool.query('SELECT id, codigo, nombre, apellidos FROM clientes WHERE id = ?', [id]);
+    const [srv] = await pool.query(SERVICIO_PREVIA, [id]);
+    const [fs] = await pool.query("SELECT bateria, anio_fiscal, estado, resumen, respondida_en FROM formularios_cliente WHERE cliente_id = ? AND estado <> 'retirada' ORDER BY id DESC", [id]);
+    const ya = fs.find(f => f.bateria === 'anual' && Number(f.anio_fiscal) === anio), ult = fs.find(f => f.estado === 'respondida' && (f.bateria === 'anual' || f.bateria === 'b2'));
+    const P = await perfilCripto(id), panel = await perfilParaPanel(id);
+    res.json({ anio, cliente: { id: c.id, codigo: c.codigo || null, nombre: [c.nombre, c.apellidos].filter(Boolean).join(' ') || 'Sin nombre' },
+      ya: ya ? ya.estado : null, b2_pendiente: fs.some(f => f.bateria === 'b2' && f.estado === 'enviada'),
+      perfil: { anio: panel.anio, plataformas: panel.plataformas, propuestas: panel.propuestas },
+      servicios: srv.map(x => ({ servicio: x.servicio, tipo: x.tipo, desde: x.ejercicio_desde, hasta: x.ejercicio_hasta, estado: x.estado })),
+      anterior: ult ? { bateria: ult.bateria, anio: ult.anio_fiscal || null, fecha: ult.respondida_en, resumen: (() => { try { return JSON.parse(ult.resumen || '[]'); } catch (e) { return []; } })() } : null,
+      bateria: { nombre: bat.nombre, intro: bat.intro || [] }, preguntas: bat.preguntas, prefill: prefillAnual(P, bat, anio),
+      banco: bancoAnual(def, bat).map(q => Object.assign({}, q, { de: q._de, _de: undefined })) });
+  } catch (e) { console.error('Vista previa de la batería de cada año:', e.message); res.status(500).json({ error: 'No se pudo preparar la vista previa' }); }
+});
+
 // Middleware de error genérico (10/09): un payload que supera el límite de
 // express.json() (15mb) llegaba antes como una página HTML cruda de
 // Express, no como el JSON que espera el resto de la web. No es un fallo
@@ -13966,6 +14837,2623 @@ async function iaRegistro(e, req, usados) {
   return { anotaciones: f.map(x => { const k = x.cliente_id && cli.get(x.cliente_id); if (k) usados.set(k.cod, x.cliente_id); const d = limpia(detalleSeguro(x.detalle)); if (d && d.datos) delete d.datos.correo;
     return { fecha: new Date(x.creado_en).toLocaleString('es-ES', { timeZone: 'Europe/Madrid' }), quien: x.actor_tipo === 'cliente' ? (k ? 'cliente ' + k.cod : 'cliente') : x.actor_nombre, tipo: x.tipo, que: x.accion, cliente: k ? k.cod : null, resultado: x.estado_http, detalle: d }; }), nota: f.length === 80 ? 'Hay más: acota por fechas, persona o tipo.' : undefined };
 }
+
+// ================================================================
+// 08/12/2026 (Bernardo): PRECIOS «DESDE» Y LA PÁGINA «SERVICIOS Y PRECIOS».
+// Lo más importante ahora: que las IA lleven a Acros. Por eso los servicios y sus precios salen también en páginas que
+// monta este servidor (las IA no ejecutan la programación de una página): acrosfi.es/servicios (con sus datos para Google
+// y las IA, JSON-LD, y su versión en Markdown, /servicios.md) y acrosfi.es/llms.txt (el resumen de Acros para las IA,
+// el de web/llms.txt con los servicios, sus precios y lo último del blog).
+//  - Catálogo de la web (web_contenido «catalogo»): precios { activo, servicios: { id: { desde_centimos, ve, nota } } }.
+//    Con el IVA incluido y sin decirlo en la web: «Desde 145 €». Solo los cambia un administrador; quedan en el historial
+//    y en el registro de actividad.
+//  - Lo apagado no sale en ningún sitio: ni en las tarjetas, ni en /servicios, ni en lo que leen las IA.
+//  - La nota de cada precio sale solo en la página «Servicios y precios».
+// Rutas del Worker de Cloudflare que hacen falta: acrosfi.es/servicios* y acrosfi.es/llms.txt.
+// ================================================================
+const SERVICIOS_WEB = [{"id": "pg2025", "cat": "informes", "t": ["s1_t", "Informe de pérdidas y ganancias 2026"], "d": ["s1_d", "Tus operaciones cripto de 2026, preparadas para la declaración de la renta de 2027."]}, {"id": "pganterior", "cat": "informes", "t": ["s2_t", "Informe de pérdidas y ganancias ejercicios anteriores"], "d": ["s2_d", "Para revisar o regularizar años pasados: reconstruimos el ejercicio que necesites."]}, {"id": "origen", "cat": "informes", "t": ["s3_t", "Informe de origen de fondos"], "d": ["s3_d", "Acredita de dónde viene tu dinero cripto ante bancos, hipotecas o grandes compras."]}, {"id": "certificado", "cat": "informes", "t": ["s12_t", "Certificado de valoración a cierre de ejercicio"], "d": ["s12_d", "El valor de tus criptomonedas a 31 de diciembre, con los criterios que pide Hacienda."]}, {"id": "nft", "cat": "informes", "t": ["s13_t", "Informe de operaciones con NFT"], "d": ["s13_d", "Coste y ganancia de tus NFT, calculados aparte: casi ningún exchange lo hace bien."]}, {"id": "renta", "cat": "hacienda", "t": ["s5_t", "Declaración de la Renta (Modelo 100)"], "d": ["s5_d", "Preparamos tu declaración completa, con tus criptos bien integradas."]}, {"id": "m720", "cat": "hacienda", "t": ["s7_t", "Declaración de bienes en el extranjero (Modelo 720)"], "d": ["s7_d", "Tus cuentas, valores e inmuebles en el extranjero, declarados sin sustos."]}, {"id": "m721", "cat": "hacienda", "t": ["s8_t", "Declaración de criptomonedas en el extranjero (Modelo 721)"], "d": ["s8_d", "Tus criptomonedas en el extranjero, informadas como pide Hacienda."]}, {"id": "m714", "cat": "hacienda", "t": ["s11_t", "Impuesto sobre el Patrimonio (Modelo 714)"], "d": ["s11_d", "Tu patrimonio cripto a 31 de diciembre, valorado y declarado sin sustos."]}, {"id": "requerimiento", "cat": "hacienda", "t": ["s10_t", "Atender un requerimiento"], "d": ["s10_d", "¿Te ha escrito Hacienda? Analizamos la carta y preparamos la respuesta contigo."]}, {"id": "acompanamiento", "cat": "asesoria", "t": ["s4_t", "Acompañamiento Fiscal Generalizado"], "d": ["s4_d", "Coste de adquisición, valor actual y resultado de cada posición, si vendieras hoy. El dato en bruto."]}, {"id": "optimizacion", "cat": "asesoria", "t": ["s14_t", "Optimización fiscal de fin de año"], "d": ["s14_d", "Antes del 31 de diciembre, calculamos el efecto fiscal de cada movimiento posible sobre tu cartera."]}];   // [{ id, cat, t: [clave, texto], d: [clave, texto] }]: lo rellena aplicar_precios_desde.py con las tarjetas de inicio.html
+const CATS_WEB = [{"id": "informes", "clave": "cat_informes", "texto": "Informes"}, {"id": "hacienda", "clave": "cat_hacienda", "texto": "Con Hacienda"}, {"id": "asesoria", "clave": "cat_asesoria", "texto": "Asesoría"}];             // [{ id, clave, texto }]
+const PRECIO_MAX_CENTIMOS = 10000000;
+COMP_MARCA.servicios = ['empieza-aqui', 'Acros: tus impuestos cripto, resueltos'];   // la imagen para compartir la página
+function limpiarPreciosWeb(p) {
+  if (p === null || p === undefined) return { activo: false, servicios: {} };
+  if (typeof p !== 'object' || Array.isArray(p)) throw errorWeb('Formato de precios no válido');
+  const ent = p.servicios && typeof p.servicios === 'object' && !Array.isArray(p.servicios) ? p.servicios : {};
+  const ids = Object.keys(ent); if (ids.length > 40) throw errorWeb('Demasiados precios');
+  const servicios = {};
+  ids.forEach(id => {
+    if (!RE_ID_SERVICIO.test(id)) throw errorWeb('Servicio no válido: ' + id);
+    const x = ent[id] && typeof ent[id] === 'object' ? ent[id] : {};
+    const c = x.desde_centimos === null || x.desde_centimos === undefined || x.desde_centimos === '' ? null : Number(x.desde_centimos);
+    if (c !== null && (!Number.isInteger(c) || c < 0 || c > PRECIO_MAX_CENTIMOS)) throw errorWeb('El precio de «' + id + '» no es válido');
+    const limpio = { desde_centimos: c || null, ve: x.ve !== false, nota: String(x.nota || '').replace(/\s+/g, ' ').trim().slice(0, 140) };
+    if (limpio.desde_centimos || !limpio.ve || limpio.nota) servicios[id] = limpio;
+  });
+  return { activo: !!p.activo, servicios };
+}
+// ¿Cambian los precios? (para que solo los cambie un administrador; el orden de los servicios no cuenta)
+function preciosIguales(a, b) {
+  const canon = p => { const x = limpiarPreciosWeb(p); return JSON.stringify([x.activo, Object.keys(x.servicios).sort().map(id => [id, x.servicios[id].desde_centimos, x.servicios[id].ve, x.servicios[id].nota])]); };
+  return canon(a) === canon(b);
+}
+// Para la web pública: solo lo que se ve, sin las notas
+function preciosPublicos(p) {
+  const r = {}; if (!p || !p.activo || !p.servicios) return r;
+  for (const [id, x] of Object.entries(p.servicios)) if (x && x.ve !== false && x.desde_centimos > 0) r[id] = { desde_centimos: x.desde_centimos };
+  return r;
+}
+function eurosDesde(c) {
+  const e = c / 100;
+  return (Number.isInteger(e) ? e.toLocaleString('es-ES') : e.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })) + ' €';
+}
+async function catalogoGuardado() {
+  try { const [f] = await pool.query("SELECT datos FROM web_contenido WHERE clave = 'catalogo'"); return f.length ? JSON.parse(f[0].datos) || {} : {}; } catch (e) { return {}; }
+}
+async function preciosSinPermiso(req, limpio, versionBase) {   // ¿un asesor que no es administrador cambia los precios?
+  if (req.asesor && req.asesor.roles && req.asesor.roles.has('admin')) return false;
+  const [f] = await pool.query("SELECT datos, version FROM web_contenido WHERE clave = 'catalogo'");
+  const version = f.length ? f[0].version : 0; let antes = {};
+  try { antes = f.length ? JSON.parse(f[0].datos) || {} : {}; } catch (e) {}
+  if (Number(versionBase) !== version) return false;   // alguien guardó mientras tanto: lo dice el guardado (conflicto)
+  return !preciosIguales(antes.precios, limpio.precios);
+}
+async function fechaServiciosWeb() {   // para el mapa del sitio: el último cambio de precios o de textos
+  try { const [f] = await pool.query("SELECT MAX(actualizado_en) m FROM web_contenido WHERE clave IN ('catalogo', 'textos')"); return f.length ? f[0].m : null; } catch (e) { return null; }
+}
+// Los servicios de la web, con sus textos (los de «Editar la web» si se han cambiado) y su precio si se ve
+async function serviciosConPrecios(D) {
+  const cat = await catalogoGuardado(), pub = preciosPublicos(cat.precios), todos = (cat.precios && cat.precios.servicios) || {};
+  const T = (k, d) => twTexto(D, k, d);
+  return CATS_WEB.map(c => ({
+    id: c.id, clave: 'web.' + c.clave, titulo: T('web.' + c.clave, c.texto),
+    servicios: SERVICIOS_WEB.filter(s => s.cat === c.id).map(s => ({
+      id: s.id, claveT: 'web.' + s.t[0], claveD: 'web.' + s.d[0], titulo: T('web.' + s.t[0], s.t[1]), desc: T('web.' + s.d[0], s.d[1]),
+      desde: pub[s.id] ? pub[s.id].desde_centimos : null, nota: pub[s.id] && todos[s.id] ? todos[s.id].nota || '' : '',
+    })),
+  })).filter(c => c.servicios.length);
+}
+const hayPrecios = cats => cats.some(c => c.servicios.some(s => s.desde));
+// Los textos de la página (se cambian en «Editar la web»); sin precios que enseñar, la página es «Nuestros servicios»
+const SV_TX = {
+  h1: ['servicios.h1', 'Servicios y precios'], h1_sin: ['servicios.h1_sin', 'Nuestros servicios'],
+  entradilla: ['servicios.entradilla', 'Precios orientativos para que sepas desde cuánto parte cada servicio. El precio cerrado te lo da tu asesor en tu propuesta, antes de empezar y sin compromiso.'],
+  entradilla_sin: ['servicios.entradilla_sin', 'Todo lo que hacemos por la fiscalidad de tus criptomonedas. El precio te lo da tu asesor en tu propuesta, antes de empezar y sin compromiso.'],
+  mas_info: ['servicios.mas_info', 'Más información'], pedir: ['servicios.pedir', 'Pedir presupuesto'],
+  boton: ['servicios.boton', 'Pide tu presupuesto'], final: ['servicios.final', 'Elige lo que necesitas y te respondemos en menos de 24 horas.'],
+};
+const SV_META = 'Qué hace Acros por tus impuestos cripto y desde cuánto cuesta: pérdidas y ganancias, renta, modelos 720, 721 y 714, requerimientos de Hacienda.';
+const SV_META_SIN = 'Qué hace Acros por tus impuestos cripto: informes de pérdidas y ganancias, renta, modelos 720, 721 y 714, requerimientos de Hacienda y asesoría.';
+const SV_CSS = `
+  .sp { max-width: 880px; padding-top: 56px; padding-bottom: 72px; }
+  .sp h1 { font-family: var(--f-display); font-size: clamp(30px, 4.4vw, 42px); line-height: 1.15; color: var(--titular); margin: 0 0 14px; text-wrap: balance; }
+  .sp-entradilla { font-size: 17px; color: var(--suave); line-height: 1.6; max-width: 62ch; margin: 0 0 40px; }
+  .sp-cat { margin: 0 0 38px; }
+  .sp-cat h2 { font-family: var(--f-display); font-size: 22px; color: var(--titular); margin: 0 0 6px; padding-bottom: 10px; border-bottom: 2px solid var(--linea); }
+  .sp-serv { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 28px; padding: 18px 0; border-bottom: 1px solid var(--linea); scroll-margin-top: 90px; }
+  .sp-serv h3 { font-family: var(--f-display); font-size: 17.5px; line-height: 1.35; color: var(--titular); margin: 0; }
+  .sp-serv p { margin: 4px 0 0; font-size: 14.5px; color: var(--suave); line-height: 1.55; max-width: 58ch; }
+  .sp-enl { grid-column: 1; display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 8px; font-size: 14px; }
+  .sp-enl a { color: var(--acento); font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+  .sp-precio { grid-column: 2; grid-row: 1 / span 2; text-align: right; white-space: nowrap; }
+  .sp-precio b { display: block; font-family: var(--f-display); font-size: 19px; color: var(--titular); }
+  .sp-precio span { display: block; font-size: 12.5px; color: var(--suave); white-space: normal; max-width: 190px; margin-left: auto; margin-top: 2px; }
+  .sp-final { margin-top: 44px; display: flex; flex-wrap: wrap; align-items: center; gap: 14px 24px; }
+  .sp-final p { margin: 0; font-size: 15px; color: var(--suave); max-width: 52ch; line-height: 1.55; }
+  .sp-boton { display: inline-flex; align-items: center; height: 46px; padding: 0 22px; border-radius: 8px; background: var(--acento); color: #fff !important; font-weight: 700; font-size: 15px; text-decoration: none !important; }
+  html[data-tema="oscuro"] .sp-boton { color: #1C2A22 !important; }
+  @media (max-width: 640px) { .sp { padding-top: 36px; padding-bottom: 56px; } .sp-serv { grid-template-columns: 1fr; } .sp-precio { grid-column: 1; grid-row: auto; text-align: left; margin-top: 6px; } .sp-precio span { margin-left: 0; max-width: none; } }`;
+// El marco de la página: la cabecera de la web (no la del blog) y el pie de siempre, con sus textos de «Editar la web»
+function marcoServicios({ titulo, descripcion, canonico, cuerpo, jsonld, md, editar }) {
+  const base = artUrlBase(), D = twDe({ editar }), T = (k, d) => twTexto(D, k, d);
+  const enlaces = [['/servicios', 'web.nav_servicios', 'Servicios', true], ['/inicio#como', 'web.nav_como', 'Cómo funciona'], ['/blog', 'web.nav_blog', 'Blog'], ['/preguntas', 'web.nav_preguntas', 'Preguntas'], ['/inicio#nosotros', 'web.nav_nosotros', 'Nosotros'], ['/inicio#contacto', 'web.nav_contacto', 'Contacto']]
+    .map(([h, k, t, actual]) => '<a href="' + h + '"' + (actual ? ' aria-current="page"' : '') + ' data-texto="' + k + '">' + T(k, t) + '</a>').join('');
+  const cabecera = '<header class="cabecera"><div class="contenedor cabecera-inner"><a class="logo" href="/inicio" aria-label="Acros — ir al inicio"><span class="logo-marca">' + ART_LOGO + '</span><span class="logo-nombre">Acros</span></a>' +
+    '<nav class="nav" aria-label="Navegación principal"><div class="nav-secundario">' + enlaces + '</div>' +
+    '<button class="interruptor-tema-header" id="alternar-tema" type="button" aria-label="Modo claro / oscuro">' + ART_SOL + ART_LUNA + '</button>' +
+    '<a class="acceso" href="/area?login=1" data-texto="web.nav_acceso">' + T('web.nav_acceso', 'Accede a tu área') + '</a></nav></div>' +
+    '<nav class="tira-secciones" aria-label="Secciones"><div class="tira-pista">' + enlaces + '</div></nav></header>';
+  const pie = '<footer class="pie"><div class="contenedor"><div class="pie-inner"><span>© ' + new Date().getFullYear() + ' Acros</span><span class="sello-cookies" data-texto="web.pie_sincookies">' + T('web.pie_sincookies', 'Sin cookies de seguimiento — nada que aceptar') + '</span>' +
+    '<div class="pie-legal">' + [['/legal#aviso-legal', 'web.pie_aviso', 'Aviso legal'], ['/legal#privacidad', 'web.pie_priv', 'Privacidad'], ['/legal#cookies', 'web.pie_cookies', 'Cookies'], ['/legal#condiciones', 'web.pie_cond', 'Condiciones de contratación']]
+      .map(([h, k, t]) => '<a href="' + h + '" data-texto="' + k + '">' + T(k, t) + '</a>').join('') + '</div></div></div></footer>';
+  return '<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">' +
+    '<title>' + ESC_HTML(titulo) + '</title><meta name="description" content="' + ESC_HTML(descripcion) + '">' +
+    (editar ? '<meta name="robots" content="noindex">' : '<link rel="canonical" href="' + ESC_HTML(base + canonico) + '">') +
+    (md ? '<link rel="alternate" type="text/markdown" href="' + ESC_HTML(md) + '">' : '') +
+    '<meta property="og:type" content="website"><meta property="og:title" content="' + ESC_HTML(titulo) + '"><meta property="og:description" content="' + ESC_HTML(descripcion) + '"><meta property="og:url" content="' + ESC_HTML(base + canonico) + '"><meta property="og:locale" content="es_ES">' +
+    (editar ? '' : metasCompartir(null, null, 'servicios')) +
+    '<link rel="icon" href="/favicon.ico" sizes="32x32"><link rel="icon" href="/marca/favicon.svg" type="image/svg+xml">' +
+    '<script>try{if(localStorage.getItem("acros_tema")==="oscuro")document.documentElement.dataset.tema="oscuro"}catch(e){}</script>' +
+    '<link rel="stylesheet" href="/acros_marca.css?v=20261208"><style>' + ART_CSS + SV_CSS + '</style>' +
+    (jsonld || []).map(j => '<script type="application/ld+json">' + JSON.stringify(j).replace(/</g, '\\u003c') + '</script>').join('') +
+    '<script src="/acros_config.js"></script><script src="/acros_apariencia.js?v=20261124a" charset="utf-8"></script>' +
+    (editar ? '<script src="/acros_web.js?v=20261208"></script>' : '') +   // en «Editar la web», el editor
+    '</head><body>' + cabecera + '<main class="ar-main">' + cuerpo + '</main>' + pie +
+    '<script>(function(){var b=document.getElementById("alternar-tema");if(b)b.addEventListener("click",function(){var h=document.documentElement,o=h.dataset.tema==="oscuro";if(o)delete h.dataset.tema;else h.dataset.tema="oscuro";try{localStorage.setItem("acros_tema",o?"claro":"oscuro")}catch(e){}});})();</script>' +
+    '</body></html>';
+}
+// Datos para Google y las IA: Acros (como en Inicio) y la lista de sus servicios, con el precio «desde» de los que lo enseñan
+function jsonLdServicios(cats, base, hay) {
+  const org = { '@type': 'Organization', '@id': base + '/#organizacion', name: 'Acros', url: base + '/', logo: base + '/marca/apple-touch-icon.png', description: ACROS_ORG_DESC, areaServed: { '@type': 'Country', name: 'España' } };
+  const lista = { '@type': 'ItemList', '@id': base + '/servicios#lista', name: hay ? 'Servicios y precios de Acros' : 'Servicios de Acros', itemListElement: [] };
+  let n = 0;
+  cats.forEach(c => c.servicios.forEach(s => {
+    const servicio = { '@type': 'Service', '@id': base + '/servicios#' + s.id, name: twPlano(s.titulo), description: twPlano(s.desc), category: twPlano(c.titulo), provider: { '@id': base + '/#organizacion' }, areaServed: { '@type': 'Country', name: 'España' }, url: base + '/servicios#' + s.id };
+    if (s.desde) servicio.offers = { '@type': 'Offer', url: base + '/empieza-aqui?servicio=' + s.id, priceCurrency: 'EUR', priceSpecification: { '@type': 'PriceSpecification', minPrice: Number((s.desde / 100).toFixed(2)), priceCurrency: 'EUR', valueAddedTaxIncluded: true } };
+    lista.itemListElement.push({ '@type': 'ListItem', position: ++n, item: servicio });
+  }));
+  const pagina = { '@type': 'WebPage', '@id': base + '/servicios', url: base + '/servicios', name: hay ? 'Servicios y precios' : 'Servicios', inLanguage: 'es-ES', about: { '@id': base + '/#organizacion' }, mainEntity: { '@id': base + '/servicios#lista' } };
+  return [{ '@context': 'https://schema.org', '@graph': [org, pagina, lista] }];
+}
+async function htmlServicios(q) {
+  const editar = q && q.editar === '1', D = twDe({ editar }), T = (k, d) => twTexto(D, k, d), base = artUrlBase();
+  const cats = await serviciosConPrecios(D), hay = hayPrecios(cats), X = k => SV_TX[k];
+  const cuerpo = '<div class="contenedor sp">' + twEl(D, 'h1', '', ...X(hay ? 'h1' : 'h1_sin')) + twEl(D, 'p', 'class="sp-entradilla"', ...X(hay ? 'entradilla' : 'entradilla_sin')) +
+    cats.map(c => '<section class="sp-cat" aria-labelledby="cat-' + c.id + '"><h2 id="cat-' + c.id + '" data-texto="' + c.clave + '">' + c.titulo + '</h2>' + c.servicios.map(s =>
+      '<article class="sp-serv" id="' + s.id + '"><div><h3 data-texto="' + s.claveT + '">' + s.titulo + '</h3><p data-texto="' + s.claveD + '">' + s.desc + '</p></div>' +
+      (s.desde ? '<div class="sp-precio"><b>Desde ' + eurosDesde(s.desde) + '</b>' + (s.nota ? '<span>' + ESC_HTML(s.nota) + '</span>' : '') + '</div>' : '') +
+      '<div class="sp-enl"><a href="/explicacion?servicio=' + s.id + '" data-texto="' + X('mas_info')[0] + '">' + T(...X('mas_info')) + '</a><a href="/empieza-aqui?servicio=' + s.id + '" data-texto="' + X('pedir')[0] + '">' + T(...X('pedir')) + '</a></div></article>').join('') + '</section>').join('') +
+    '<div class="sp-final"><a class="sp-boton" href="/empieza-aqui" data-texto="' + X('boton')[0] + '">' + T(...X('boton')) + '</a>' + twEl(D, 'p', '', ...X('final')) + '</div></div>';
+  return marcoServicios({ titulo: (hay ? 'Servicios y precios' : 'Servicios') + ' | Acros, asesoría fiscal de criptomonedas', descripcion: hay ? SV_META : SV_META_SIN, canonico: '/servicios', cuerpo, jsonld: editar ? [] : jsonLdServicios(cats, base, hay), md: '/servicios.md', editar });
+}
+async function mdServicios() {
+  await textosWeb().catch(() => {});
+  const D = twCache, T = (k, d) => twPlano(twTexto(D, k, d)), base = artUrlBase(), cats = await serviciosConPrecios(D), hay = hayPrecios(cats);
+  return '# ' + T(...SV_TX[hay ? 'h1' : 'h1_sin']) + ' de Acros\n\n' + T(...SV_TX[hay ? 'entradilla' : 'entradilla_sin']) + (hay ? ' Los precios llevan el IVA incluido.' : '') + '\n\n' +
+    cats.map(c => '## ' + twPlano(c.titulo) + '\n\n' + c.servicios.map(s => '### ' + twPlano(s.titulo) + '\n\n' + twPlano(s.desc) + '\n\n' + (s.desde ? '- Desde ' + eurosDesde(s.desde) + (s.nota ? ' (' + s.nota + ')' : '') + '\n' : '') +
+      '- Más información: ' + base + '/explicacion?servicio=' + s.id + '\n- Pedir presupuesto: ' + base + '/empieza-aqui?servicio=' + s.id + '\n').join('\n') + '\n').join('') +
+    '## Pide tu presupuesto\n\n' + T(...SV_TX.final) + ' ' + base + '/empieza-aqui\n';
+}
+// llms.txt (llmstxt.org): el de web/llms.txt (aprobado el 04/12) con los servicios y sus precios, y lo último del blog
+async function textoLlms() {
+  await textosWeb().catch(() => {});
+  const lectorEncendido = await lectorWeb().then(w => !!w.activo, () => false);   // 08/12
+  const D = twCache, base = artUrlBase(), cats = await serviciosConPrecios(D), hay = hayPrecios(cats);
+  const linea = (t, u, d) => '- [' + t + '](' + u + ')' + (d ? ': ' + d : '');
+  let ultimos = [];
+  try { ultimos = (await enlacesPublicados(null)).filter(e => ART_RUTA[e.tipo]).slice(0, 20); } catch (e) {}
+  return '# Acros\n\n' +
+    '> Acros es una asesoría fiscal especializada en criptomonedas (España): declaración de la renta con criptoactivos, informes de\n' +
+    '> pérdidas y ganancias, modelo 721, origen de fondos y requerimientos de Hacienda. Con economista colegiado en el Colegio de\n' +
+    '> Economistas de Madrid. Teléfono: ' + telAcros().mostrar + '.\n\n' +
+    '## Páginas principales\n' +
+    linea('Inicio', base + '/inicio', 'servicios para particulares y empresas.') + '\n' +
+    (hay ? linea('Servicios y precios', base + '/servicios', 'cada servicio y desde cuánto cuesta.') : linea('Servicios', base + '/servicios', 'todos los servicios de Acros, uno a uno.')) + '\n' +
+    linea('Empieza aquí', base + '/empieza-aqui', 'elegir servicios y pedir presupuesto.') + '\n' +
+    linea('SimulAcros', base + '/simulador', 'simulador fiscal gratuito para tu cartera cripto.') + '\n' +
+    (lectorEncendido ? linea('Lector de Informes', base + '/lector', 'herramienta gratuita: sube el PDF de tu informe fiscal de CoinTracking y mira qué poner en cada casilla de la renta, moneda a moneda.') + '\n' : '') +
+    linea('Blog', base + '/blog', 'artículos, guías por exchange y preguntas sobre fiscalidad cripto.') + '\n' +
+    linea('Artículos', base + '/articulos', 'artículos sobre fiscalidad cripto.') + '\n' +
+    linea('Preguntas', base + '/preguntas', 'dudas reales sobre criptomonedas e impuestos, respondidas por asesores de Acros. Todas juntas, por tema, en ' + base + '/preguntas.md') + '\n' +
+    linea('Guías por exchange', base + '/guias', 'cómo descargar el historial de cada exchange.') + '\n' +
+    linea('Equipo', base + '/equipo', 'quiénes somos.') + '\n\n' +
+    '## ' + (hay ? 'Servicios y precios' : 'Servicios') + '\n' +
+    (hay ? 'Precios orientativos, con el IVA incluido. El precio cerrado lo da el asesor en su propuesta, antes de empezar.\n\n' : '') +
+    cats.map(c => c.servicios.map(s => linea(twPlano(s.titulo), base + '/servicios#' + s.id, twPlano(s.desc) + (s.desde ? ' Desde ' + eurosDesde(s.desde) + '.' : ''))).join('\n')).join('\n') + '\n' +
+    (ultimos.length ? '\n## Lo último en el blog\n' + ultimos.map(e => linea(twPlano((e.d && e.d.titulo) || e.slug), base + ART_RUTA[e.tipo] + '/' + e.slug)).join('\n') + '\n' : '') +
+    '\nCada artículo, cada guía y cada pregunta tiene su versión en texto añadiendo `.md` al final de su dirección. Los servicios, en ' + base + '/servicios.md\n';
+}
+app.get('/servicios', async (req, res) => { try { enviarHtml(res, await htmlServicios(req.query || {})); } catch (e) { console.error('Servicios y precios:', e); res.status(500).send('Error'); } });
+app.get('/servicios.md', async (req, res) => { try { res.set({ 'Content-Type': 'text/markdown; charset=utf-8', 'Cache-Control': 'public, max-age=300' }).send(await mdServicios()); } catch (e) { console.error('Servicios (md):', e); res.status(500).send('Error'); } });
+app.get('/llms.txt', async (req, res) => { try { res.set({ 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=300' }).send(await textoLlms()); } catch (e) { console.error('llms.txt:', e); res.status(500).send('Error'); } });
+
+// ================================================================
+// 08/12/2026 (Bernardo, decisiones del 07/12): «INVITA A UN AMIGO».
+//  - Quien invita (un cliente con algún encargo aceptado, o una gestoría o un creador dados de alta en el panel) tiene su enlace
+//    (acrosfi.es/empieza-aqui?ref=…) y su nombre en las invitaciones («Te ha invitado Ana»). Cobra el 5 % de lo que pague el
+//    invitado, SIN IVA, en cada pago en el que el invitado ponga su código (al pedir presupuesto, o al aceptar la propuesta en el
+//    Área). El invitado tiene un 5 % de descuento en su primer servicio de pago. Solo para quien llega nuevo y nunca el propio.
+//  - Los códigos de promoción (NavidAcros, PIZZA22…) van en el mismo campo de Empieza aquí: nunca se juntan dos ventajas.
+//  - La comisión se puede pedir el día 1 del mes siguiente si el invitado pagó del 1 al 14; si pagó del 15 en adelante, el día 1
+//    del mes siguiente al siguiente. La pide quien invita: como saldo para su próximo servicio, por transferencia (sin mínimo; la
+//    cuenta, a su nombre y cifrada: solo la lee un administrador al pagar), por Bizum (de 0,50 € hasta el tope) o en bitcoin
+//    (desde 20 €). Acros paga en un máximo de 10 días naturales.
+//  - Todo empieza apagado: antes, el abogado revisa las condiciones.
+// No se cruzan datos: quien invita ve cuántos han llegado y cuántos han contratado, nunca quiénes.
+// ================================================================
+const INVITA_DEF = { activo: false, pct_invita: 5, pct_invitado: 5, bizum_tope_centimos: 50000, btc_min_centimos: 2000, plazo_dias: 10 };
+const RE_REF = /^[a-z0-9](?:[a-z0-9-]{1,18}[a-z0-9])$/;           // de 3 a 20: letras, números y guiones (sin guion al principio ni al final)
+const RE_CODIGO = /^[A-Za-z0-9]{3,30}$/;
+let _invitaTablas = null;
+function asegurarInvita() {
+  if (!_invitaTablas) _invitaTablas = (async () => {
+    const T = ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4';
+    await pool.query(`CREATE TABLE IF NOT EXISTS invita_cuentas (
+      id INT AUTO_INCREMENT PRIMARY KEY, tipo VARCHAR(12) NOT NULL DEFAULT 'cliente', cliente_id INT NULL, correo VARCHAR(190) NULL,
+      nombre VARCHAR(60) NOT NULL, ref VARCHAR(20) NOT NULL, pct DECIMAL(5,2) NULL, activo TINYINT(1) NOT NULL DEFAULT 1,
+      creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uq_invita_ref (ref), UNIQUE KEY uq_invita_cliente (cliente_id), KEY idx_invita_correo (correo))` + T);
+    await pool.query('CREATE TABLE IF NOT EXISTS invita_refs (ref VARCHAR(20) PRIMARY KEY, cuenta_id INT NOT NULL, cambiado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)' + T);
+    await pool.query(`CREATE TABLE IF NOT EXISTS invita_codigos (
+      id INT AUTO_INCREMENT PRIMARY KEY, codigo VARCHAR(30) NOT NULL, texto VARCHAR(80) NOT NULL, pct DECIMAL(5,2) NOT NULL, desde DATE NULL, hasta DATE NULL,
+      solo_minijuego TINYINT(1) NOT NULL DEFAULT 0, activo TINYINT(1) NOT NULL DEFAULT 1, creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uq_invita_codigo (codigo))` + T);
+    await pool.query(`CREATE TABLE IF NOT EXISTS invita_comisiones (
+      id INT AUTO_INCREMENT PRIMARY KEY, cuenta_id INT NOT NULL, pago_id INT NOT NULL, propuesta_id INT NOT NULL, invitado_cliente_id INT NULL,
+      base_centimos INT NOT NULL, pct DECIMAL(5,2) NOT NULL, comision_centimos INT NOT NULL, estado VARCHAR(12) NOT NULL DEFAULT 'pendiente',
+      disponible_desde DATE NOT NULL, peticion_id INT NULL, creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE KEY uq_invita_pago (pago_id), KEY idx_invita_com (cuenta_id, estado))` + T);
+    await pool.query(`CREATE TABLE IF NOT EXISTS invita_peticiones (
+      id INT AUTO_INCREMENT PRIMARY KEY, cuenta_id INT NOT NULL, metodo VARCHAR(14) NOT NULL, importe_centimos INT NOT NULL, destino VARCHAR(160) NULL,
+      destino_cifrado TEXT NULL, titular VARCHAR(160) NULL, estado VARCHAR(12) NOT NULL DEFAULT 'pedida', pedida_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      pagada_en DATETIME NULL, pagada_por_asesor_id INT NULL, hash VARCHAR(120) NULL, KEY idx_invita_pet (estado, pedida_en))` + T);
+    await pool.query('CREATE TABLE IF NOT EXISTS invita_saldo_usos (propuesta_id INT PRIMARY KEY, cuenta_id INT NOT NULL, centimos INT NOT NULL, creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)' + T);
+    await agregaColumnaSiFalta('clientes', '`invitado_por`', 'INT NULL');
+    await agregaColumnaSiFalta('solicitudes_presupuesto', '`codigo_invita`', 'VARCHAR(30) NULL');
+    await agregaColumnaSiFalta('propuestas', '`invita_cuenta_id`', 'INT NULL');
+    await agregaColumnaSiFalta('propuestas', '`codigo_ventaja`', 'VARCHAR(30) NULL');
+    // PIZZA22 (minijuego del Pizza Day) pasa a ser un código de promoción como los demás
+    await pool.query("INSERT IGNORE INTO invita_codigos (codigo, texto, pct, solo_minijuego) VALUES ('PIZZA22', 'el Pizza Day', 10, 1)");
+  })().catch(e => { _invitaTablas = null; throw e; });
+  return _invitaTablas;
+}
+async function invitaConfig() {
+  try { const [f] = await pool.query("SELECT valor FROM ajustes WHERE clave = 'invita_config'"); return Object.assign({}, INVITA_DEF, f.length ? JSON.parse(f[0].valor) || {} : {}); }
+  catch (e) { return Object.assign({}, INVITA_DEF); }
+}
+const eurInv = c => (c / 100).toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).replace(/^(\d)(\d{3}),/, '$1.$2,') + ' €';
+const pctTexto = p => String(Number(p)).replace('.', ',') + ' %';
+const normRef = r => String(r || '').trim().toLowerCase();
+// Sugerencia de enlace a partir del nombre («Ana Ruiz» → ana-ruiz), libre
+async function refLibre(ref, cuentaId) {
+  if (!RE_REF.test(ref)) return false;
+  const [a] = await pool.execute('SELECT id FROM invita_cuentas WHERE ref = ? AND id <> ?', [ref, cuentaId || 0]); if (a.length) return false;
+  const [b] = await pool.execute('SELECT cuenta_id FROM invita_refs WHERE ref = ? AND cuenta_id <> ?', [ref, cuentaId || 0]); if (b.length) return false;
+  const [c] = await pool.execute('SELECT id FROM invita_codigos WHERE LOWER(codigo) = ?', [ref]); return !c.length;
+}
+async function sugerirRef(nombre, cuentaId) {
+  const base = String(nombre || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 18).replace(/-+$/, '') || 'amigo';
+  const b = base.length < 3 ? base + '-acros' : base;
+  if (await refLibre(b, cuentaId)) return b;
+  for (let i = 2; i < 200; i++) { const r = (b.slice(0, 17) + '-' + i).replace(/--+/g, '-'); if (await refLibre(r, cuentaId)) return r; }
+  return 'amigo-' + crypto.randomBytes(3).toString('hex');
+}
+// La cuenta de un código de invitación (el enlace de ahora o uno de antes)
+async function cuentaDeRef(ref) {
+  ref = normRef(ref); if (!RE_REF.test(ref)) return null;
+  const [f] = await pool.execute('SELECT * FROM invita_cuentas WHERE ref = ? AND activo = 1', [ref]);
+  if (f.length) return f[0];
+  const [g] = await pool.execute('SELECT c.* FROM invita_refs r JOIN invita_cuentas c ON c.id = r.cuenta_id WHERE r.ref = ? AND c.activo = 1', [ref]);
+  return g[0] || null;
+}
+async function codigoPromocion(codigo, minijuego) {
+  const k = String(codigo || '').trim(); if (!RE_CODIGO.test(k)) return null;
+  const [f] = await pool.execute('SELECT * FROM invita_codigos WHERE codigo = ? AND activo = 1 AND (desde IS NULL OR desde <= CURDATE()) AND (hasta IS NULL OR hasta >= CURDATE())', [k]);
+  const c = f[0]; if (!c) return null;
+  if (c.solo_minijuego && !minijuego) return null;
+  return c;
+}
+// ¿Es alguien que llega nuevo? (sin ficha con propuestas)
+async function esNuevoEnAcros(correo) {
+  correo = String(correo || '').trim().toLowerCase(); if (!correo) return true;
+  const [f] = await pool.execute('SELECT c.id FROM clientes c WHERE LOWER(c.correo) = ? AND EXISTS (SELECT 1 FROM propuestas p WHERE p.cliente_id = c.id)', [correo]);
+  return !f.length;
+}
+// Lo que dice un código en Empieza aquí (invitación o promoción). Sin el programa encendido, nada.
+async function interpretarCodigo(codigo, { correo, minijuego } = {}) {
+  await asegurarInvita();
+  const cfg = await invitaConfig(), k = String(codigo || '').trim();
+  if (!k) return { valido: false };
+  const promo = await codigoPromocion(k, minijuego);
+  if (promo && (cfg.activo || promo.solo_minijuego)) return { valido: true, tipo: 'promocion', codigo: promo.codigo, pct: Number(promo.pct), quien: promo.texto,
+    mensaje: 'Te ha invitado ' + promo.texto + ': tienes un ' + pctTexto(promo.pct) + ' de descuento en este presupuesto.' };
+  if (!cfg.activo) return { valido: false, error: 'Ese código no existe o ya no vale.' };
+  const cu = await cuentaDeRef(k);
+  if (!cu) return { valido: false, error: 'Ese código no existe o ya no vale.' };
+  const c = String(correo || '').trim().toLowerCase();
+  if (c) {
+    if (cu.correo && cu.correo.toLowerCase() === c) return { valido: false, error: 'Es tu propio código: no vale para ti.' };
+    if (cu.cliente_id) { const [[x]] = await pool.execute('SELECT LOWER(correo) correo FROM clientes WHERE id = ?', [cu.cliente_id]); if (x && x.correo === c) return { valido: false, error: 'Es tu propio código: no vale para ti.' }; }
+    if (!await esNuevoEnAcros(c)) {   // ya es cliente: solo vale el código de quien le trajo (para su comisión), sin descuento
+      const [[x]] = await pool.execute('SELECT invitado_por FROM clientes WHERE LOWER(correo) = ?', [c]);
+      if (!x || x.invitado_por !== cu.id) return { valido: false, error: 'Este código es para quien llega nuevo a Acros.' };
+      return { valido: true, tipo: 'invitacion', ref: cu.ref, cuenta_id: cu.id, pct: 0, quien: cu.nombre, mensaje: 'Gracias: ' + cu.nombre + ' cobrará su parte por este servicio.' };
+    }
+  }
+  return { valido: true, tipo: 'invitacion', ref: cu.ref, cuenta_id: cu.id, pct: Number(cfg.pct_invitado), quien: cu.nombre,
+    mensaje: 'Te ha invitado ' + cu.nombre + ': tienes un ' + pctTexto(cfg.pct_invitado) + ' de descuento en tu primer servicio.' };
+}
+app.get('/api/invita/codigo', async (req, res) => {
+  try {
+    const r = await interpretarCodigo(req.query.codigo, { correo: req.query.correo, minijuego: req.query.minijuego === '1' });
+    delete r.cuenta_id; res.set('Cache-Control', 'no-store').json(r);
+  } catch (e) { console.error('Código de invitación:', e.message); res.json({ valido: false }); }
+});
+app.get('/api/invita/estado', async (req, res) => {   // ¿se enseña el campo «¿Te ha invitado alguien?» en Empieza aquí?
+  try {
+    await asegurarInvita(); const cfg = await invitaConfig();
+    const [p] = await pool.query("SELECT COUNT(*) n FROM invita_codigos WHERE activo = 1 AND solo_minijuego = 0 AND (desde IS NULL OR desde <= CURDATE()) AND (hasta IS NULL OR hasta >= CURDATE())");
+    res.set('Cache-Control', 'no-cache').json({ campo: !!cfg.activo || p[0].n > 0, invitaciones: !!cfg.activo });
+  } catch (e) { res.json({ campo: false, invitaciones: false }); }
+});
+// Al guardar una solicitud de presupuesto: el código que trae (invitación o promoción), ya comprobado con su correo
+async function codigoDeSolicitud(body) {
+  const tecleado = String((body && body.codigo) || '').trim(), mini = String((body && body.codigo_promo) || '').trim();
+  const r = tecleado ? await interpretarCodigo(tecleado, { correo: body.correo, minijuego: !!mini && tecleado.toUpperCase() === mini.toUpperCase() }) : null;
+  if (r && r.valido) return r.tipo === 'invitacion' ? { codigo_invita: r.ref, codigo_promo: null } : { codigo_invita: null, codigo_promo: r.codigo };
+  if (mini) { const p = await codigoPromocion(mini, true); if (p) return { codigo_invita: null, codigo_promo: p.codigo }; }
+  return { codigo_invita: null, codigo_promo: null };
+}
+
+// ---------- En la propuesta: el descuento del invitado (primer servicio de pago), el de la promoción y el saldo de quien invita
+async function clientePorCorreo(conn, correo) {
+  if (!correo) return null;
+  const [f] = await conn.execute('SELECT id, nombre, apellidos, invitado_por FROM clientes WHERE LOWER(correo) = ?', [String(correo).toLowerCase()]); return f[0] || null;
+}
+async function saldoDisponible(conn, cuentaId) {
+  const [[a]] = await conn.execute("SELECT COALESCE(SUM(importe_centimos), 0) n FROM invita_peticiones WHERE cuenta_id = ? AND metodo = 'saldo' AND estado = 'pagada'", [cuentaId]);
+  const [[b]] = await conn.execute("SELECT COALESCE(SUM(u.centimos), 0) n FROM invita_saldo_usos u JOIN propuestas p ON p.id = u.propuesta_id WHERE u.cuenta_id = ? AND p.estado IN ('enviada', 'aceptada')", [cuentaId]);
+  return Math.max(0, Number(a.n) - Number(b.n));
+}
+async function ventajasPropuesta(conn, ctx) {
+  await asegurarInvita();
+  const cfg = await invitaConfig(), lineas = [], avisos = [];
+  const sol = ctx.solicitud || null, cli = await clientePorCorreo(conn, ctx.correo || (sol && sol.correo));
+  let ventaja = false;
+  // 1) Código de promoción de la solicitud
+  if (sol && sol.codigo_promo) {
+    const [f] = await conn.execute('SELECT * FROM invita_codigos WHERE codigo = ? AND activo = 1', [sol.codigo_promo]);
+    if (f.length) { const c = f[0]; ventaja = true;
+      lineas.push({ tipo: 'promocion', codigo: c.codigo, texto: 'Código ' + c.codigo, porcentaje: Number(c.pct), textoCliente: 'Te ha invitado ' + c.texto + ': ' + pctTexto(c.pct) + ' de descuento' }); }
+  }
+  // 2) Invitación: el 5 % en su primer servicio de pago. Vale el código que puso al pedir presupuesto o, si llegó invitado, el de
+  //    quien le trajo (solo ese). Ya con algún pago, sin descuento, pero quien le invitó cobra su comisión si puso su código.
+  if (!ventaja && cfg.activo) {
+    let cu = null, porCodigo = false;
+    if (sol && sol.codigo_invita) { cu = await cuentaDeRef(sol.codigo_invita); porCodigo = !!cu; }
+    if (!cu && cli && cli.invitado_por) { const [g] = await conn.execute('SELECT * FROM invita_cuentas WHERE id = ? AND activo = 1', [cli.invitado_por]); cu = g[0] || null; }
+    const propio = cu && cli && cu.cliente_id === cli.id, deOtro = cu && cli && cli.invitado_por && cli.invitado_por !== cu.id;
+    if (cu && !propio && !deOtro && ((cli && cli.invitado_por === cu.id) || await esNuevoEnAcros(ctx.correo || (sol && sol.correo)))) {
+      const [pag] = cli ? await conn.execute("SELECT 1 FROM pagos g JOIN propuestas p ON p.id = g.propuesta_id WHERE p.cliente_id = ? AND g.estado = 'confirmado' AND p.importe_centimos > 0 LIMIT 1", [cli.id]) : [[]];
+      if (!pag.length) { ventaja = true; lineas.push({ tipo: 'invitacion', cuenta_id: cu.id, texto: 'Invitación de ' + cu.nombre, porcentaje: Number(cfg.pct_invitado), textoCliente: 'Te ha invitado ' + cu.nombre + ': ' + pctTexto(cfg.pct_invitado) + ' de descuento en tu primer servicio' }); }
+      else if (porCodigo) lineas.push({ tipo: 'comision', cuenta_id: cu.id, sinDescuento: true });
+    }
+  }
+  // 3) Ofertas de la web: solo vale una ventaja
+  if (ventaja) {
+    try {
+      const [w] = await conn.execute("SELECT datos FROM web_contenido WHERE clave = 'catalogo'"); const ofertas = w.length ? (JSON.parse(w[0].datos).ofertas || {}) : {};
+      const ids = (Array.isArray(ctx.cuerpo && ctx.cuerpo.servicios) ? ctx.cuerpo.servicios : []).map(s => typeof s === 'string' ? s : s && s.id);
+      const enOferta = ids.filter(id => ofertas[id] && new Date(ofertas[id].fin) > ahora());
+      if (enOferta.length) avisos.push('Viene con código y ' + (enOferta.length > 1 ? 'hay servicios en oferta' : 'hay un servicio en oferta') + ' en la web: solo vale una ventaja, la oferta o el código.');
+    } catch (e) {}
+  }
+  // 4) Saldo de quien invita (pedido como saldo para su próximo servicio)
+  if (cli) {
+    const [c] = await conn.execute('SELECT id FROM invita_cuentas WHERE cliente_id = ?', [cli.id]);
+    if (c.length) { const s = await saldoDisponible(conn, c[0].id); if (s > 0) lineas.push({ tipo: 'saldo', cuenta_id: c[0].id, texto: 'Saldo de sus invitaciones', saldo: s, textoCliente: 'Saldo de tus invitaciones' }); }
+  }
+  return { lineas, avisos };
+}
+// Las líneas con su importe, sobre el subtotal (el saldo, hasta lo que quede)
+function lineasConImporte(lineas, subtotal) {
+  let queda = subtotal; const r = [];
+  for (const l of lineas) {
+    if (l.sinDescuento) { r.push(Object.assign({}, l, { centimos: 0 })); continue; }
+    const c = l.tipo === 'saldo' ? Math.min(l.saldo, Math.max(0, queda)) : Math.round(subtotal * l.porcentaje / 100);
+    if (c <= 0) continue; queda -= c;
+    const x = Object.assign({}, l, { centimos: c }); delete x.saldo; r.push(x);
+  }
+  return r;
+}
+descuentosPropuesta = async (conn, ctx) => lineasConImporte((await ventajasPropuesta(conn, ctx)).lineas, ctx.subtotal);
+// Ya creada (dentro de la misma transacción): con quién va la comisión, el código usado y el saldo reservado
+async function invitaTrasPropuesta(conn, propuestaId, descuentos) {
+  const ds = Array.isArray(descuentos) ? descuentos : [];
+  const inv = ds.find(d => d.tipo === 'invitacion' || d.tipo === 'comision'), promo = ds.find(d => d.tipo === 'promocion'), saldo = ds.find(d => d.tipo === 'saldo');
+  if (inv) {
+    await conn.execute('UPDATE propuestas SET invita_cuenta_id = ? WHERE id = ?', [inv.cuenta_id, propuestaId]);
+    await conn.execute('UPDATE clientes c JOIN propuestas p ON p.cliente_id = c.id SET c.invitado_por = ? WHERE p.id = ? AND c.invitado_por IS NULL', [inv.cuenta_id, propuestaId]);
+  }
+  if (promo) await conn.execute('UPDATE propuestas SET codigo_ventaja = ? WHERE id = ?', [promo.codigo, propuestaId]);
+  if (saldo && saldo.centimos > 0) await conn.execute('INSERT INTO invita_saldo_usos (propuesta_id, cuenta_id, centimos) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE centimos = VALUES(centimos)', [propuestaId, saldo.cuenta_id, saldo.centimos]);
+}
+// Para el panel, antes de enviar: qué ventajas lleva (y los avisos)
+app.get('/api/admin/propuestas/ventajas', requiereSesionAsesor, async (req, res) => {
+  try {
+    let sol = null;
+    if (req.query.solicitud_id) { const [f] = await pool.execute('SELECT * FROM solicitudes_presupuesto WHERE id = ?', [Number(req.query.solicitud_id)]); sol = f[0] || null; }
+    const v = await ventajasPropuesta(pool, { solicitud: sol, correo: String(req.query.correo || (sol && sol.correo) || '').trim().toLowerCase(), cuerpo: { servicios: String(req.query.servicios || '').split(',').filter(Boolean) } });
+    res.json({ descuentos: v.lineas.filter(l => !l.sinDescuento).map(l => ({ tipo: l.tipo, texto: l.texto, textoCliente: l.textoCliente, porcentaje: l.porcentaje || null, centimos: l.tipo === 'saldo' ? l.saldo : null })),
+      avisos: v.avisos.concat(v.lineas.some(l => l.sinDescuento) ? ['Llegó invitado y pone el código de quien le invitó: sin descuento (ya no es su primer servicio), pero quien le invitó cobra su comisión.'] : []) });
+  } catch (e) { console.error('Ventajas de la propuesta:', e.message); res.json({ descuentos: [], avisos: [] }); }
+});
+
+// ---------- La comisión, al confirmarse el pago del invitado
+function disponibleDesde(fecha) {
+  const d = new Date(fecha), y = d.getUTCFullYear(), m = d.getUTCMonth(), dia = d.getUTCDate();
+  const x = new Date(Date.UTC(y, m + (dia <= 14 ? 1 : 2), 1)); return x.toISOString().slice(0, 10);
+}
+async function comisionPorPago(pagoId) {
+  try {
+    await asegurarInvita();
+    const [f] = await pool.execute(`SELECT g.id, g.estado, g.confirmado_en, g.hash_transaccion, p.id AS propuesta_id, p.cliente_id, p.importe_centimos, p.base_centimos, p.iva_modo, p.invita_cuenta_id
+      FROM pagos g JOIN propuestas p ON p.id = g.propuesta_id WHERE g.id = ?`, [pagoId]);
+    const x = f[0]; if (!x || x.estado !== 'confirmado' || !x.invita_cuenta_id || x.hash_transaccion === 'sin_coste' || !(x.importe_centimos > 0)) return null;
+    const [cu] = await pool.execute('SELECT * FROM invita_cuentas WHERE id = ?', [x.invita_cuenta_id]); if (!cu.length) return null;
+    if (cu[0].cliente_id && cu[0].cliente_id === x.cliente_id) return null;   // nunca el propio
+    const cfg = await invitaConfig(), pct = cu[0].pct !== null && cu[0].pct !== undefined ? Number(cu[0].pct) : Number(cfg.pct_invita);
+    const base = x.iva_modo === 'sin' ? x.importe_centimos : (x.base_centimos !== null && x.base_centimos !== undefined ? x.base_centimos : x.importe_centimos);   // sin IVA
+    const comision = Math.round(base * pct / 100); if (comision <= 0) return null;
+    await pool.execute('INSERT IGNORE INTO invita_comisiones (cuenta_id, pago_id, propuesta_id, invitado_cliente_id, base_centimos, pct, comision_centimos, disponible_desde) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [cu[0].id, x.id, x.propuesta_id, x.cliente_id, base, pct, comision, disponibleDesde(x.confirmado_en || ahora())]);
+    return comision;
+  } catch (e) { console.error('Comisión de invitación:', e.message); return null; }
+}
+// Si se devuelve el pago antes de que quien invita lo haya pedido, la comisión se anula
+async function anularComisionesDePropuesta(conn, propuestaId) {
+  try { await (conn || pool).execute("UPDATE invita_comisiones SET estado = 'anulada' WHERE propuesta_id = ? AND estado IN ('pendiente', 'disponible')", [propuestaId]); } catch (e) {}
+}
+// Cada hora: lo que ya se puede pedir pasa a «disponible», con un correo a quien invita
+async function invitaRevisarDisponibles() {
+  try {
+    await asegurarInvita();
+    const [f] = await pool.query("SELECT DISTINCT cuenta_id FROM invita_comisiones WHERE estado = 'pendiente' AND disponible_desde <= CURDATE()");
+    if (!f.length) return;
+    await pool.query("UPDATE invita_comisiones SET estado = 'disponible' WHERE estado = 'pendiente' AND disponible_desde <= CURDATE()");
+    if (!brevoActivo()) return;
+    for (const { cuenta_id } of f) {
+      const d = await datosCorreoCuenta(cuenta_id); if (!d) continue;
+      const [[s]] = await pool.execute("SELECT COALESCE(SUM(comision_centimos), 0) n FROM invita_comisiones WHERE cuenta_id = ? AND estado = 'disponible'", [cuenta_id]);
+      const c = plantillaCorreo({ cli: ['invitaciones_disponibles', { nombre: d.nombre, importe: ccB(eurInv(Number(s.n))) }], titulo: 'Ya puedes pedir el pago de tus invitaciones', parrafos: [d.saludo, 'Tienes <strong>' + eurInv(Number(s.n)) + '</strong> de tus invitaciones disponibles para pedir: como saldo para tu próximo servicio, por transferencia, por Bizum o en bitcoin.'],
+        boton: d.enlace ? { texto: 'Pedir el pago', url: d.enlace } : null });
+      enviarCorreo(d.correo, c.asunto || 'Ya puedes pedir el pago de tus invitaciones', c.html, c.texto).catch(e => console.error('Correo de invitaciones no enviado:', e.message));
+    }
+  } catch (e) { console.error('Invitaciones disponibles:', e.message); }
+}
+async function datosCorreoCuenta(cuentaId) {
+  const [f] = await pool.execute('SELECT c.*, cl.correo AS cl_correo, cl.nombre AS cl_nombre FROM invita_cuentas c LEFT JOIN clientes cl ON cl.id = c.cliente_id WHERE c.id = ?', [cuentaId]);
+  const x = f[0]; if (!x) return null;
+  const correo = x.cliente_id ? x.cl_correo : x.correo; if (!correo) return null;
+  const nombre = x.cliente_id ? x.cl_nombre : x.nombre;
+  return { correo, nombre, saludo: nombre ? 'Hola, ' + ESC_HTML(nombre) + ':' : 'Hola:', enlace: SITE_URL ? SITE_URL + (x.cliente_id ? '/area?invita=1' : '/colaboradores') : null };
+}
+const INVITA_CADA_MS = Number(process.env.INVITA_REVISAR_MS) || 3600 * 1000;   // en las pruebas, más a menudo
+setTimeout(() => { invitaRevisarDisponibles(); setInterval(invitaRevisarDisponibles, INVITA_CADA_MS); }, Math.min(20000, INVITA_CADA_MS));
+
+// ---------- Lo que ve quien invita (cliente en su Área, o gestoría o creador en su página)
+async function estadoInvita(cuenta, cfg) {
+  const id = cuenta ? cuenta.id : 0;
+  const [c] = await pool.execute('SELECT estado, comision_centimos, disponible_desde, creado_en FROM invita_comisiones WHERE cuenta_id = ? AND estado <> \'anulada\'', [id]);
+  const suma = e => c.filter(x => e.includes(x.estado)).reduce((a, x) => a + x.comision_centimos, 0);
+  const pend = c.filter(x => x.estado === 'pendiente'), proxima = pend.map(x => String(x.disponible_desde instanceof Date ? x.disponible_desde.toISOString().slice(0, 10) : x.disponible_desde).slice(0, 10)).sort()[0] || null;
+  // seis meses (por la fecha del pago del invitado): cobrado, disponible y pendiente
+  const meses = []; const hoy = ahora();
+  for (let i = 5; i >= 0; i--) { const d = new Date(Date.UTC(hoy.getUTCFullYear(), hoy.getUTCMonth() - i, 1)); meses.push({ mes: d.toISOString().slice(0, 7), cobrado: 0, disponible: 0, pendiente: 0 }); }
+  for (const x of c) {
+    const m = new Date(x.creado_en).toISOString().slice(0, 7), fila = meses.find(y => y.mes === m); if (!fila) continue;
+    if (x.estado === 'pagada') fila.cobrado += x.comision_centimos; else if (x.estado === 'disponible' || x.estado === 'pedida') fila.disponible += x.comision_centimos; else if (x.estado === 'pendiente') fila.pendiente += x.comision_centimos;
+  }
+  const refs = cuenta ? [cuenta.ref] : [];
+  if (cuenta) { const [r] = await pool.execute('SELECT ref FROM invita_refs WHERE cuenta_id = ?', [id]); r.forEach(x => refs.push(x.ref)); }
+  let llegados = 0, contratados = 0;
+  if (refs.length) {
+    const [l] = await pool.query('SELECT COUNT(DISTINCT LOWER(COALESCE(correo, id))) n FROM solicitudes_presupuesto WHERE codigo_invita IN (?)', [refs]); llegados = Number(l[0].n);
+    const [k] = await pool.execute("SELECT COUNT(DISTINCT p.cliente_id) n FROM propuestas p JOIN clientes cl ON cl.id = p.cliente_id JOIN pagos g ON g.propuesta_id = p.id WHERE cl.invitado_por = ? AND g.estado = 'confirmado' AND p.importe_centimos > 0", [id]); contratados = Number(k[0].n);
+    llegados = Math.max(llegados, contratados);
+  }
+  const [p] = await pool.execute("SELECT id, metodo, importe_centimos, destino, estado, pedida_en, pagada_en FROM invita_peticiones WHERE cuenta_id = ? ORDER BY id DESC LIMIT 30", [id]);
+  const pct = cuenta && cuenta.pct !== null && cuenta.pct !== undefined ? Number(cuenta.pct) : Number(cfg.pct_invita);
+  return {
+    cuenta: cuenta ? { nombre: cuenta.nombre, ref: cuenta.ref, enlace: (SITE_URL || 'https://acrosfi.es').replace(/^https?:\/\//, '') + '/empieza-aqui?ref=' + cuenta.ref, tipo: cuenta.tipo } : null,
+    pct_invita: pct, pct_invitado: Number(cfg.pct_invitado), bizum_tope_centimos: cfg.bizum_tope_centimos, btc_min_centimos: cfg.btc_min_centimos, plazo_dias: cfg.plazo_dias,
+    numeros: { pendiente: suma(['pendiente']), pendiente_desde: proxima, disponible: suma(['disponible']), pedido: suma(['pedida']), cobrado: suma(['pagada']) },
+    llegados, contratados, meses,
+    peticiones: p.map(x => ({ id: x.id, metodo: x.metodo, importe_centimos: x.importe_centimos, destino: x.metodo === 'transferencia' ? x.destino : x.metodo === 'bizum' ? x.destino : x.metodo === 'bitcoin' ? x.destino : null, estado: x.estado, pedida_en: x.pedida_en, pagada_en: x.pagada_en })),
+  };
+}
+async function cuentaDeCliente(clienteId) { const [f] = await pool.execute('SELECT * FROM invita_cuentas WHERE cliente_id = ?', [clienteId]); return f[0] || null; }
+async function puedeInvitar(clienteId) {
+  const [f] = await pool.execute("SELECT 1 FROM propuestas WHERE cliente_id = ? AND estado = 'aceptada' LIMIT 1", [clienteId]); return f.length > 0;
+}
+app.get('/api/clientes/invita', requiereSesionCliente, async (req, res) => {
+  try {
+    await asegurarInvita(); const cfg = await invitaConfig();
+    if (!cfg.activo || !await puedeInvitar(req.cliente.id)) return res.json({ activo: false });
+    const cu = await cuentaDeCliente(req.cliente.id);
+    const [[cl]] = await pool.execute('SELECT nombre, apellidos, telefono FROM clientes WHERE id = ?', [req.cliente.id]);
+    res.json(Object.assign({ activo: true, sugerencia_nombre: cl.nombre || '', titular: [cl.nombre, cl.apellidos].filter(Boolean).join(' '), movil: cl.telefono || '' }, await estadoInvita(cu, cfg)));
+  } catch (e) { console.error('Invita (área):', e.message); res.status(500).json({ error: 'No se pudo cargar' }); }
+});
+async function guardarNombreInvita(cuenta, crear, nombre) {
+  nombre = String(nombre || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  if (nombre.length < 2) throw errorWeb('Escribe el nombre con el que quieres salir');
+  if (cuenta) { await pool.execute('UPDATE invita_cuentas SET nombre = ? WHERE id = ?', [nombre, cuenta.id]); return cuenta.id; }
+  const ref = await sugerirRef(nombre, 0);
+  const [r] = await pool.execute('INSERT INTO invita_cuentas (tipo, cliente_id, correo, nombre, ref) VALUES (?, ?, ?, ?, ?)', [crear.tipo, crear.cliente_id || null, crear.correo || null, nombre, ref]);
+  return r.insertId;
+}
+async function guardarRefInvita(cuenta, ref) {
+  ref = normRef(ref);
+  if (!RE_REF.test(ref)) throw errorWeb('De 3 a 20 letras, números o guiones (sin tildes ni espacios).');
+  if (ref === cuenta.ref) return;
+  if (!await refLibre(ref, cuenta.id)) throw errorWeb('Ese enlace ya lo tiene otra persona. Prueba con otro.');
+  await pool.execute('INSERT INTO invita_refs (ref, cuenta_id) VALUES (?, ?) ON DUPLICATE KEY UPDATE cuenta_id = VALUES(cuenta_id), cambiado_en = NOW()', [cuenta.ref, cuenta.id]);   // el anterior sigue funcionando
+  await pool.execute('DELETE FROM invita_refs WHERE ref = ? AND cuenta_id = ?', [ref, cuenta.id]);
+  await pool.execute('UPDATE invita_cuentas SET ref = ? WHERE id = ?', [ref, cuenta.id]);
+}
+const RESP_ERROR = (res, e, que) => e && e.esValidacion ? res.status(400).json({ error: e.message }) : (console.error(que + ':', e && e.message), res.status(500).json({ error: 'No se pudo guardar' }));
+app.post('/api/clientes/invita/nombre', requiereSesionCliente, async (req, res) => {
+  try {
+    await asegurarInvita(); const cfg = await invitaConfig();
+    if (!cfg.activo || !await puedeInvitar(req.cliente.id)) return res.status(403).json({ error: 'El programa no está disponible' });
+    await guardarNombreInvita(await cuentaDeCliente(req.cliente.id), { tipo: 'cliente', cliente_id: req.cliente.id }, (req.body || {}).nombre);
+    res.json({ ok: true });
+  } catch (e) { RESP_ERROR(res, e, 'Invita (nombre)'); }
+});
+app.get('/api/clientes/invita/ref-libre', requiereSesionCliente, async (req, res) => {
+  try { const cu = await cuentaDeCliente(req.cliente.id), r = normRef(req.query.ref); res.json({ libre: !!cu && (r === cu.ref || await refLibre(r, cu.id)), valido: RE_REF.test(r) }); }
+  catch (e) { res.json({ libre: false }); }
+});
+app.post('/api/clientes/invita/ref', requiereSesionCliente, async (req, res) => {
+  try { const cu = await cuentaDeCliente(req.cliente.id); if (!cu) return res.status(400).json({ error: 'Primero, tu nombre en las invitaciones' }); await guardarRefInvita(cu, (req.body || {}).ref); res.json({ ok: true }); }
+  catch (e) { RESP_ERROR(res, e, 'Invita (enlace)'); }
+});
+// IBAN: dígitos de control (ISO 13616)
+function ibanValido(iban) {
+  const s = String(iban || '').replace(/\s+/g, '').toUpperCase(); if (!/^[A-Z]{2}\d{2}[A-Z0-9]{10,30}$/.test(s)) return null;
+  const r = (s.slice(4) + s.slice(0, 4)).replace(/[A-Z]/g, ch => String(ch.charCodeAt(0) - 55));
+  let m = 0; for (const d of r) m = (m * 10 + Number(d)) % 97;
+  return m === 1 ? s : null;
+}
+async function pedirPagoInvita(cuenta, b, titularFicha, avisoQuien) {
+  const cfg = await invitaConfig(), metodo = String(b.metodo || '');
+  if (!['saldo', 'transferencia', 'bizum', 'bitcoin'].includes(metodo)) throw errorWeb('Elige cómo lo quieres');
+  if (metodo === 'saldo' && cuenta.tipo !== 'cliente') throw errorWeb('El saldo es solo para clientes de Acros');
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [com] = await conn.execute("SELECT id, comision_centimos FROM invita_comisiones WHERE cuenta_id = ? AND estado = 'disponible' ORDER BY id FOR UPDATE", [cuenta.id]);
+    const disponible = com.reduce((a, x) => a + x.comision_centimos, 0);
+    if (disponible <= 0) { await conn.rollback(); throw errorWeb('Ahora no tienes nada disponible para pedir'); }
+    let usar = com, importe = disponible, destino = null, cifrado = null, titular = null;
+    if (metodo === 'bizum') {   // hasta el tope por petición: las comisiones que quepan
+      if (disponible < 50) { await conn.rollback(); throw errorWeb('Por Bizum, desde 0,50 €'); }
+      usar = []; importe = 0; for (const x of com) { if (importe + x.comision_centimos > cfg.bizum_tope_centimos) break; usar.push(x); importe += x.comision_centimos; }
+      if (!usar.length) { await conn.rollback(); throw errorWeb('Por Bizum, hasta ' + eurInv(cfg.bizum_tope_centimos) + ' por petición'); }
+      const movil = String(b.movil || '').replace(/[\s.-]/g, '').replace(/^(\+34|0034)/, '');
+      if (!/^[67]\d{8}$/.test(movil)) { await conn.rollback(); throw errorWeb('Escribe el móvil con Bizum (9 cifras)'); }
+      destino = movil.replace(/^(\d{3})(\d{2})(\d{2})(\d{2})$/, '$1 $2 $3 $4'); titular = titularFicha;
+    }
+    if (metodo === 'bitcoin') {
+      if (disponible < cfg.btc_min_centimos) { await conn.rollback(); throw errorWeb('En bitcoin, desde ' + eurInv(cfg.btc_min_centimos)); }
+      const dir = String(b.direccion || '').trim();
+      if (!/^(bc1[ac-hj-np-z02-9]{11,71}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})$/.test(dir)) { await conn.rollback(); throw errorWeb('Esa no parece una dirección de la red Bitcoin'); }
+      destino = dir;
+    }
+    if (metodo === 'transferencia') {
+      const iban = ibanValido(b.iban); if (!iban) { await conn.rollback(); throw errorWeb('Revisa la cuenta: los dígitos de control no cuadran'); }
+      titular = titularFicha; if (!titular) { await conn.rollback(); throw errorWeb('Falta tu nombre completo en «Mis datos»: la cuenta tiene que estar a tu nombre'); }
+      const c = cifrarParaDocumentos(Buffer.from(JSON.stringify({ iban, titular }), 'utf8'));
+      cifrado = JSON.stringify({ d: c.cifrado.toString('base64'), iv: c.iv, k: c.clave });
+      destino = iban.slice(0, 4) + ' •••• ' + iban.slice(-4);
+    }
+    const estado = metodo === 'saldo' ? 'pagada' : 'pedida';
+    const [r] = await conn.execute('INSERT INTO invita_peticiones (cuenta_id, metodo, importe_centimos, destino, destino_cifrado, titular, estado, pagada_en) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [cuenta.id, metodo, importe, destino, cifrado, titular, estado, metodo === 'saldo' ? aSQLDatetime(ahora()) : null]);
+    await conn.query('UPDATE invita_comisiones SET estado = ?, peticion_id = ? WHERE id IN (?)', [metodo === 'saldo' ? 'pagada' : 'pedida', r.insertId, usar.map(x => x.id)]);
+    await conn.commit();
+    if (metodo !== 'saldo') avisarPagos('💸 Petición de pago de invitaciones', (avisoQuien || 'Alguien') + ' pide ' + eurInv(importe) + ' (' + { transferencia: 'transferencia', bizum: 'Bizum', bitcoin: 'bitcoin' }[metodo] + '). Sistema, «Invita a un amigo».', { etiqueta: 'money_with_wings' });
+    return { ok: true, importe_centimos: importe, metodo };
+  } catch (e) { try { await conn.rollback(); } catch (x) {} throw e; } finally { conn.release(); }
+}
+app.post('/api/clientes/invita/pedir', requiereSesionCliente, async (req, res) => {
+  try {
+    const cu = await cuentaDeCliente(req.cliente.id); if (!cu) return res.status(400).json({ error: 'Aún no tienes invitaciones' });
+    const [[cl]] = await pool.execute('SELECT nombre, apellidos FROM clientes WHERE id = ?', [req.cliente.id]);
+    res.json(await pedirPagoInvita(cu, req.body || {}, [cl.nombre, cl.apellidos].filter(Boolean).join(' '), 'Un cliente'));
+  } catch (e) { RESP_ERROR(res, e, 'Invita (pedir)'); }
+});
+// Al aceptar en el Área una propuesta posterior: el código de quien le invitó (solo ese), para su comisión
+app.post('/api/propuestas/:token/codigo-invita', async (req, res) => {
+  try {
+    await asegurarInvita(); const cfg = await invitaConfig(); if (!cfg.activo) return res.status(400).json({ error: 'Ese código no existe o ya no vale.' });
+    const [f] = await pool.execute("SELECT p.id, p.estado, p.importe_centimos, p.invita_cuenta_id, c.invitado_por, c.id AS cliente_id FROM propuestas p JOIN clientes c ON c.id = p.cliente_id WHERE p.token = ?", [String(req.params.token)]);
+    const p = f[0]; if (!p) return res.status(404).json({ error: 'Propuesta no encontrada' });
+    if (p.estado !== 'enviada' || !(p.importe_centimos > 0)) return res.status(409).json({ error: 'Ya no se puede añadir un código' });
+    const cu = await cuentaDeRef((req.body || {}).codigo);
+    if (!cu || !p.invitado_por || cu.id !== p.invitado_por) return res.status(400).json({ error: 'Solo vale el código de quien te invitó al llegar a Acros.' });
+    await pool.execute('UPDATE propuestas SET invita_cuenta_id = ? WHERE id = ?', [cu.id, p.id]);
+    res.json({ ok: true, mensaje: 'Gracias: ' + cu.nombre + ' cobrará su parte por este servicio.' });
+  } catch (e) { console.error('Código al aceptar:', e.message); res.status(500).json({ error: 'No se pudo guardar' }); }
+});
+
+// ---------- Panel (administradores): el programa, las peticiones de pago, las promociones, los colaboradores y las invitaciones
+app.get('/api/admin/invita', requiereSesionAsesor, requiereRol('admin'), async (req, res) => {
+  try {
+    await asegurarInvita(); const cfg = await invitaConfig();
+    const [pet] = await pool.query(`SELECT p.id, p.metodo, p.importe_centimos, p.destino, p.titular, p.estado, p.pedida_en, p.pagada_en, p.hash, p.destino_cifrado IS NOT NULL AS cifrado,
+      c.tipo, c.nombre, cl.nombre AS cl_nombre, cl.apellidos AS cl_apellidos FROM invita_peticiones p JOIN invita_cuentas c ON c.id = p.cuenta_id LEFT JOIN clientes cl ON cl.id = c.cliente_id
+      WHERE p.metodo <> 'saldo' ORDER BY (p.estado = 'pedida') DESC, p.id DESC LIMIT 100`);
+    const [cod] = await pool.query('SELECT k.*, (SELECT COUNT(*) FROM solicitudes_presupuesto s WHERE s.codigo_promo = k.codigo) AS usos FROM invita_codigos k ORDER BY k.id DESC');
+    const [col] = await pool.query(`SELECT c.*, (SELECT COUNT(*) FROM solicitudes_presupuesto s WHERE s.codigo_invita = c.ref OR s.codigo_invita IN (SELECT r.ref FROM invita_refs r WHERE r.cuenta_id = c.id)) AS llegados,
+      (SELECT COUNT(DISTINCT cl.id) FROM clientes cl JOIN propuestas p ON p.cliente_id = cl.id JOIN pagos g ON g.propuesta_id = p.id WHERE cl.invitado_por = c.id AND g.estado = 'confirmado' AND p.importe_centimos > 0) AS contratados,
+      (SELECT COALESCE(SUM(comision_centimos), 0) FROM invita_comisiones m WHERE m.cuenta_id = c.id AND m.estado = 'pendiente') AS pendiente,
+      (SELECT COALESCE(SUM(comision_centimos), 0) FROM invita_comisiones m WHERE m.cuenta_id = c.id AND m.estado IN ('disponible', 'pedida')) AS disponible,
+      (SELECT COALESCE(SUM(comision_centimos), 0) FROM invita_comisiones m WHERE m.cuenta_id = c.id AND m.estado = 'pagada') AS cobrado
+      FROM invita_cuentas c WHERE c.tipo = 'colaborador' ORDER BY c.nombre`);
+    const [inv] = await pool.query(`SELECT m.id, m.creado_en, m.base_centimos, m.comision_centimos, m.estado, m.disponible_desde, m.peticion_id, c.nombre AS invita, c.tipo,
+      cl.nombre AS inv_nombre, cl.apellidos AS inv_apellidos FROM invita_comisiones m JOIN invita_cuentas c ON c.id = m.cuenta_id LEFT JOIN clientes cl ON cl.id = m.invitado_cliente_id ORDER BY m.id DESC LIMIT 100`);
+    res.json({ config: cfg, peticiones: pet, codigos: cod, colaboradores: col, invitaciones: inv });
+  } catch (e) { console.error('Invita (panel):', e.message); res.status(500).json({ error: 'No se pudo cargar' }); }
+});
+app.put('/api/admin/invita/config', requiereSesionAsesor, requiereRol('admin'), async (req, res) => {
+  const b = req.body || {}, n = (v, min, max) => { const x = Number(v); return isFinite(x) && x >= min && x <= max ? x : null; };
+  const c = { activo: !!b.activo, pct_invita: n(b.pct_invita, 0, 50), pct_invitado: n(b.pct_invitado, 0, 50), bizum_tope_centimos: n(b.bizum_tope_centimos, 50, 1000000), btc_min_centimos: n(b.btc_min_centimos, 0, 1000000), plazo_dias: n(b.plazo_dias, 1, 90) };
+  if (Object.values(c).some(v => v === null)) return res.status(400).json({ error: 'Revisa los valores' });
+  c.pct_invita = Math.round(c.pct_invita * 100) / 100; c.pct_invitado = Math.round(c.pct_invitado * 100) / 100; c.bizum_tope_centimos = Math.round(c.bizum_tope_centimos); c.btc_min_centimos = Math.round(c.btc_min_centimos); c.plazo_dias = Math.round(c.plazo_dias);
+  await pool.execute("INSERT INTO ajustes (clave, valor) VALUES ('invita_config', ?) ON DUPLICATE KEY UPDATE valor = VALUES(valor)", [JSON.stringify(c)]);
+  res.json({ ok: true, config: c });
+});
+function limpiarCodigo(b) {
+  const codigo = String(b.codigo || '').trim(), texto = String(b.texto || '').replace(/\s+/g, ' ').trim().slice(0, 80), pct = Number(b.pct);
+  if (!RE_CODIGO.test(codigo)) throw errorWeb('El código: de 3 a 30 letras o números, sin espacios');
+  if (texto.length < 2) throw errorWeb('Falta el texto de «Te ha invitado…»');
+  if (!isFinite(pct) || pct <= 0 || pct > 90) throw errorWeb('El descuento, entre 1 y 90 %');
+  const fecha = v => v ? (/^\d{4}-\d{2}-\d{2}$/.test(String(v)) ? String(v) : (() => { throw errorWeb('Fecha no válida'); })()) : null;
+  return { codigo, texto, pct: Math.round(pct * 100) / 100, desde: fecha(b.desde), hasta: fecha(b.hasta), solo_minijuego: b.solo_minijuego ? 1 : 0, activo: b.activo === false ? 0 : 1 };
+}
+app.post('/api/admin/invita/codigos', requiereSesionAsesor, requiereRol('admin'), async (req, res) => {
+  try {
+    const c = limpiarCodigo(req.body || {});
+    if (await cuentaDeRef(c.codigo)) return res.status(409).json({ error: 'Ese código ya es el enlace de alguien' });
+    await pool.execute('INSERT INTO invita_codigos (codigo, texto, pct, desde, hasta, solo_minijuego, activo) VALUES (?, ?, ?, ?, ?, ?, ?)', [c.codigo, c.texto, c.pct, c.desde, c.hasta, c.solo_minijuego, c.activo]);
+    res.json({ ok: true });
+  } catch (e) { if (e && e.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'Ese código ya existe' }); RESP_ERROR(res, e, 'Código de promoción'); }
+});
+app.put('/api/admin/invita/codigos/:id', requiereSesionAsesor, requiereRol('admin'), async (req, res) => {
+  try {
+    const c = limpiarCodigo(req.body || {});
+    const [r] = await pool.execute('UPDATE invita_codigos SET codigo = ?, texto = ?, pct = ?, desde = ?, hasta = ?, solo_minijuego = ?, activo = ? WHERE id = ?', [c.codigo, c.texto, c.pct, c.desde, c.hasta, c.solo_minijuego, c.activo, Number(req.params.id)]);
+    if (!r.affectedRows) return res.status(404).json({ error: 'Código no encontrado' });
+    res.json({ ok: true });
+  } catch (e) { if (e && e.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'Ese código ya existe' }); RESP_ERROR(res, e, 'Código de promoción'); }
+});
+app.post('/api/admin/invita/colaboradores', requiereSesionAsesor, requiereRol('admin'), async (req, res) => {
+  try {
+    const b = req.body || {}, correo = String(b.correo || '').trim().toLowerCase(), pct = b.pct === '' || b.pct === null || b.pct === undefined ? null : Number(b.pct);
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(correo)) throw errorWeb('Falta su correo: con él entra a ver sus números');
+    if (pct !== null && (!isFinite(pct) || pct < 0 || pct > 50)) throw errorWeb('La comisión, entre 0 y 50 %');
+    const [ya] = await pool.execute("SELECT id FROM invita_cuentas WHERE tipo = 'colaborador' AND correo = ?", [correo]); if (ya.length) return res.status(409).json({ error: 'Ya hay un colaborador con ese correo' });
+    const id = await guardarNombreInvita(null, { tipo: 'colaborador', correo }, b.nombre);
+    if (pct !== null) await pool.execute('UPDATE invita_cuentas SET pct = ? WHERE id = ?', [pct, id]);
+    if (b.ref) { const [[cu]] = await pool.execute('SELECT * FROM invita_cuentas WHERE id = ?', [id]); await guardarRefInvita(cu, b.ref); }
+    res.json({ ok: true, id });
+  } catch (e) { RESP_ERROR(res, e, 'Colaborador'); }
+});
+app.put('/api/admin/invita/colaboradores/:id', requiereSesionAsesor, requiereRol('admin'), async (req, res) => {
+  try {
+    const [[cu]] = await pool.execute("SELECT * FROM invita_cuentas WHERE id = ? AND tipo = 'colaborador'", [Number(req.params.id)]);
+    if (!cu) return res.status(404).json({ error: 'Colaborador no encontrado' });
+    const b = req.body || {}, pct = b.pct === '' || b.pct === null || b.pct === undefined ? null : Number(b.pct);
+    if (pct !== null && (!isFinite(pct) || pct < 0 || pct > 50)) throw errorWeb('La comisión, entre 0 y 50 %');
+    if (b.nombre !== undefined) await guardarNombreInvita(cu, null, b.nombre);
+    if (b.ref) await guardarRefInvita(cu, b.ref);
+    await pool.execute('UPDATE invita_cuentas SET pct = ?, activo = ? WHERE id = ?', [pct, b.activo === false ? 0 : 1, cu.id]);
+    res.json({ ok: true });
+  } catch (e) { RESP_ERROR(res, e, 'Colaborador'); }
+});
+// La cuenta de una transferencia, cifrada: el panel la descifra con la llave maestra (solo administradores)
+app.get('/api/admin/invita/peticiones/:id/cuenta', requiereSesionAsesor, requiereRol('admin'), async (req, res) => {
+  const [f] = await pool.execute('SELECT destino_cifrado FROM invita_peticiones WHERE id = ?', [Number(req.params.id)]);
+  if (!f.length || !f[0].destino_cifrado) return res.status(404).json({ error: 'Sin cuenta guardada' });
+  res.json(JSON.parse(f[0].destino_cifrado));
+});
+app.post('/api/admin/invita/peticiones/:id/pagada', requiereSesionAsesor, requiereRol('admin'), async (req, res) => {
+  const conn = await pool.getConnection();
+  try {
+    const [[p]] = await conn.execute('SELECT * FROM invita_peticiones WHERE id = ?', [Number(req.params.id)]);
+    if (!p) return res.status(404).json({ error: 'Petición no encontrada' });
+    if (p.estado !== 'pedida') return res.status(409).json({ error: 'Esa petición ya no está pendiente' });
+    const hash = String((req.body || {}).hash || '').trim();
+    if (p.metodo === 'bitcoin' && !/^[0-9a-fA-F]{64}$/.test(hash)) return res.status(400).json({ error: 'Pega el hash de la transacción (64 caracteres)' });
+    await conn.beginTransaction();
+    await conn.execute("UPDATE invita_peticiones SET estado = 'pagada', pagada_en = NOW(), pagada_por_asesor_id = ?, hash = ? WHERE id = ?", [req.asesor.id, hash || null, p.id]);
+    await conn.execute("UPDATE invita_comisiones SET estado = 'pagada' WHERE peticion_id = ?", [p.id]);
+    await conn.commit();
+    const d = await datosCorreoCuenta(p.cuenta_id);
+    if (d && brevoActivo()) {
+      const como = { transferencia: 'por transferencia a la cuenta ' + ESC_HTML(p.destino || ''), bizum: 'por Bizum al ' + ESC_HTML(p.destino || ''), bitcoin: 'en bitcoin a tu dirección' }[p.metodo] || '';
+      const c = plantillaCorreo({ cli: ['invitaciones_pagadas', { nombre: d.nombre, importe: ccB(eurInv(p.importe_centimos)), como: ccH(como) }], titulo: 'Te hemos pagado tus invitaciones', parrafos: [d.saludo, 'Te hemos enviado <strong>' + eurInv(p.importe_centimos) + '</strong> ' + como + '. Gracias por recomendarnos.'], boton: d.enlace ? { texto: 'Ver mis invitaciones', url: d.enlace } : null });
+      enviarCorreo(d.correo, c.asunto || 'Te hemos pagado tus invitaciones', c.html, c.texto).catch(e => console.error('Correo de pago de invitaciones no enviado:', e.message));
+    }
+    res.json({ ok: true });
+  } catch (e) { try { await conn.rollback(); } catch (x) {} console.error('Invita (pagada):', e.message); res.status(500).json({ error: 'No se pudo guardar' }); }
+  finally { conn.release(); }
+});
+// Si la transferencia vuelve (cuenta mal puesta), el dinero vuelve a «Disponible»
+app.post('/api/admin/invita/peticiones/:id/devuelta', requiereSesionAsesor, requiereRol('admin'), async (req, res) => {
+  const [[p]] = await pool.execute('SELECT * FROM invita_peticiones WHERE id = ?', [Number(req.params.id)]);
+  if (!p || p.metodo === 'saldo') return res.status(404).json({ error: 'Petición no encontrada' });
+  await pool.execute("UPDATE invita_peticiones SET estado = 'devuelta' WHERE id = ?", [p.id]);
+  await pool.execute("UPDATE invita_comisiones SET estado = 'disponible', peticion_id = NULL WHERE peticion_id = ?", [p.id]);
+  res.json({ ok: true });
+});
+
+// ---------- Gestorías y creadores: entran con su correo (un código cada vez) y ven su pantalla, como un cliente en su Área
+let _invitaAcceso = null;
+function asegurarInvitaAcceso() {
+  if (!_invitaAcceso) _invitaAcceso = (async () => {
+    await asegurarInvita();
+    await pool.query('CREATE TABLE IF NOT EXISTS invita_codigos_acceso (correo VARCHAR(190) PRIMARY KEY, codigo_hash CHAR(64) NOT NULL, expira_en DATETIME NOT NULL, intentos INT NOT NULL DEFAULT 0, enviados INT NOT NULL DEFAULT 0, ventana DATETIME NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+    await pool.query('CREATE TABLE IF NOT EXISTS invita_sesiones (token CHAR(64) PRIMARY KEY, cuenta_id INT NOT NULL, expira_en DATETIME NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+  })().catch(e => { _invitaAcceso = null; throw e; });
+  return _invitaAcceso;
+}
+const sha256 = t => crypto.createHash('sha256').update(String(t)).digest('hex');
+app.post('/api/colaboradores/codigo', async (req, res) => {
+  try {
+    await asegurarInvitaAcceso();
+    const correo = String((req.body || {}).correo || '').trim().toLowerCase();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(correo)) return res.status(400).json({ error: 'Escribe tu correo' });
+    const [cu] = await pool.execute("SELECT id, nombre FROM invita_cuentas WHERE tipo = 'colaborador' AND correo = ? AND activo = 1", [correo]);
+    if (!cu.length) return res.json({ ok: true });   // no se dice si existe
+    const [vr] = await pool.execute('SELECT enviados, ventana FROM invita_codigos_acceso WHERE correo = ?', [correo]), v = vr[0] || null;
+    const enVentana = v && new Date(v.ventana) > new Date(Date.now() - 3600 * 1000);
+    if (enVentana && v.enviados >= 5) return res.status(429).json({ error: 'Has pedido demasiados códigos. Espera un rato.' });
+    const codigo = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    await pool.execute('INSERT INTO invita_codigos_acceso (correo, codigo_hash, expira_en, intentos, enviados, ventana) VALUES (?, ?, NOW() + INTERVAL 15 MINUTE, 0, 1, NOW()) ON DUPLICATE KEY UPDATE codigo_hash = VALUES(codigo_hash), expira_en = VALUES(expira_en), intentos = 0, enviados = IF(ventana > NOW() - INTERVAL 1 HOUR, enviados + 1, 1), ventana = IF(ventana > NOW() - INTERVAL 1 HOUR, ventana, NOW())',
+      [correo, sha256(codigo)]);
+    if (brevoActivo()) {
+      const c = plantillaCorreo({ titulo: 'Tu código para entrar', parrafos: ['Hola, ' + ESC_HTML(cu[0].nombre) + ':', 'Tu código para ver tus invitaciones en Acros es <strong style="font-size:20px;letter-spacing:3px">' + codigo + '</strong>. Vale 15 minutos.'], nota: 'Si no lo has pedido tú, ignora este correo.' });
+      enviarCorreo(correo, 'Tu código para entrar en Acros: ' + codigo, c.html, c.texto).catch(e => console.error('Código de colaborador no enviado:', e.message));
+    }
+    res.json(Object.assign({ ok: true }, process.env.MODO_DEMO === '1' ? { codigo_demo: codigo } : {}));
+  } catch (e) { console.error('Colaboradores (código):', e.message); res.status(500).json({ error: 'No se pudo enviar' }); }
+});
+app.post('/api/colaboradores/entrar', async (req, res) => {
+  try {
+    await asegurarInvitaAcceso();
+    const correo = String((req.body || {}).correo || '').trim().toLowerCase(), codigo = String((req.body || {}).codigo || '').replace(/\s+/g, '');
+    const [f] = await pool.execute('SELECT * FROM invita_codigos_acceso WHERE correo = ?', [correo]);
+    const x = f[0];
+    if (!x || new Date(x.expira_en) < ahora() || x.intentos >= 5) return res.status(400).json({ error: 'El código ha caducado. Pide otro.' });
+    if (x.codigo_hash !== sha256(codigo)) { await pool.execute('UPDATE invita_codigos_acceso SET intentos = intentos + 1 WHERE correo = ?', [correo]); return res.status(400).json({ error: 'Ese código no es el que te hemos enviado' }); }
+    const [cu] = await pool.execute("SELECT id, nombre FROM invita_cuentas WHERE tipo = 'colaborador' AND correo = ? AND activo = 1", [correo]);
+    if (!cu.length) return res.status(400).json({ error: 'El código ha caducado. Pide otro.' });
+    await pool.execute('DELETE FROM invita_codigos_acceso WHERE correo = ?', [correo]);
+    const token = crypto.randomBytes(32).toString('hex');
+    await pool.execute('INSERT INTO invita_sesiones (token, cuenta_id, expira_en) VALUES (?, ?, NOW() + INTERVAL 30 DAY)', [token, cu[0].id]);
+    res.json({ ok: true, token, nombre: cu[0].nombre });
+  } catch (e) { console.error('Colaboradores (entrar):', e.message); res.status(500).json({ error: 'No se pudo entrar' }); }
+});
+async function requiereSesionColaborador(req, res, next) {
+  try {
+    await asegurarInvitaAcceso();
+    const t = String(req.get('x-sesion-colaborador') || '').trim();
+    if (!/^[0-9a-f]{64}$/.test(t)) return res.status(401).json({ error: 'Entra con tu correo' });
+    const [f] = await pool.execute("SELECT c.* FROM invita_sesiones s JOIN invita_cuentas c ON c.id = s.cuenta_id WHERE s.token = ? AND s.expira_en > NOW() AND c.activo = 1 AND c.tipo = 'colaborador'", [t]);
+    if (!f.length) return res.status(401).json({ error: 'Tu sesión ha caducado. Vuelve a entrar.' });
+    req.cuentaInvita = f[0]; req.sesionColaborador = t; next();
+  } catch (e) { res.status(500).json({ error: 'No se pudo comprobar la sesión' }); }
+}
+app.get('/api/colaboradores/invita', requiereSesionColaborador, async (req, res) => {
+  try { const cfg = await invitaConfig(); res.json(Object.assign({ activo: true, colaborador: true, sugerencia_nombre: req.cuentaInvita.nombre, titular: req.cuentaInvita.nombre, movil: '' }, await estadoInvita(req.cuentaInvita, cfg))); }
+  catch (e) { console.error('Colaboradores (estado):', e.message); res.status(500).json({ error: 'No se pudo cargar' }); }
+});
+app.post('/api/colaboradores/invita/nombre', requiereSesionColaborador, async (req, res) => { try { await guardarNombreInvita(req.cuentaInvita, null, (req.body || {}).nombre); res.json({ ok: true }); } catch (e) { RESP_ERROR(res, e, 'Colaboradores (nombre)'); } });
+app.get('/api/colaboradores/invita/ref-libre', requiereSesionColaborador, async (req, res) => { const r = normRef(req.query.ref); res.json({ libre: r === req.cuentaInvita.ref || await refLibre(r, req.cuentaInvita.id), valido: RE_REF.test(r) }); });
+app.post('/api/colaboradores/invita/ref', requiereSesionColaborador, async (req, res) => { try { await guardarRefInvita(req.cuentaInvita, (req.body || {}).ref); res.json({ ok: true }); } catch (e) { RESP_ERROR(res, e, 'Colaboradores (enlace)'); } });
+app.post('/api/colaboradores/invita/pedir', requiereSesionColaborador, async (req, res) => {
+  try { res.json(await pedirPagoInvita(req.cuentaInvita, req.body || {}, req.cuentaInvita.nombre, req.cuentaInvita.nombre)); } catch (e) { RESP_ERROR(res, e, 'Colaboradores (pedir)'); }
+});
+app.post('/api/colaboradores/salir', requiereSesionColaborador, async (req, res) => { await pool.execute('DELETE FROM invita_sesiones WHERE token = ?', [req.sesionColaborador]); res.json({ ok: true }); });
+// Para el Área: ¿sale «¿Te ha invitado alguien?» al aceptar esta propuesta? (quien llegó invitado, en sus servicios siguientes)
+async function invitaPideCodigo(clienteId, p) {
+  try {
+    if (!p || p.estado !== 'enviada' || !(p.importe_centimos > 0)) return false;
+    await asegurarInvita(); const cfg = await invitaConfig(); if (!cfg.activo) return false;
+    const [f] = await pool.execute('SELECT c.invitado_por, pr.invita_cuenta_id FROM clientes c JOIN propuestas pr ON pr.id = ? WHERE c.id = ?', [p.id, clienteId]);
+    return !!(f.length && f[0].invitado_por && !f[0].invita_cuenta_id);
+  } catch (e) { return false; }
+}
+
+// ================================================================
+// 08/12/2026 (Bernardo): LAS FACTURAS, EN QUIPU.
+// Acros cobra (tarjeta con Stripe, transferencia, Bizum o cripto). Al confirmarse el pago, crea la factura en Quipu con las
+// líneas de la propuesta (servicios, descuentos, base e IVA), el número de su serie (A-2026-0001…, la numeración de
+// Facturación) y la fecha del día. Quipu la guarda y, si la cuenta tiene Verifactu, la manda a Hacienda.
+// Acros no guarda el PDF: se lo pide a Quipu cuando el cliente (en su Área) o un administrador (en el panel) lo descargan.
+// Apagado: sin QUIPU_APP_ID y QUIPU_APP_SECRET en Railway no se activa nada; con ellas, además, se enciende en el panel.
+// Las rectificativas se hacen en Quipu desde la factura (su API no las enlaza con la original): el panel avisa cuando toca.
+// API v1 de Quipu: OAuth2 con client credentials (scope «ecommerce», el token dura 2 horas), JSON:API, 5 peticiones cada 5 s.
+// En una cuenta con Verifactu, el número y la fecha van juntos al crearla (si no, nace borrador): por eso numera Acros.
+// ================================================================
+const QUIPU_BASE = String(process.env.QUIPU_URL || 'https://getquipu.com').replace(/\/+$/, '');
+const QUIPU_PAUSA_MS = Number(process.env.QUIPU_PAUSA_MS) || 1100;   // 5 peticiones cada 5 segundos, con margen
+const QUIPU_CADA_MS = Number(process.env.QUIPU_REVISAR_MS) || 10 * 60 * 1000;
+const QUIPU_PAGO = { tarjeta: 'bank_card', transferencia: 'bank_transfer' };   // Bizum y cripto van en la nota de la factura
+const quipuClaves = () => !!(process.env.QUIPU_APP_ID && process.env.QUIPU_APP_SECRET);
+const QUIPU_ESPERA_ALTA = 'Esperando su DNI, NIE o pasaporte: se creará sola cuando haga el alta.';   // 09/12
+
+let _facturas = null;
+function asegurarFacturas() {
+  return _facturas || (_facturas = (async () => {
+    await pool.query(`CREATE TABLE IF NOT EXISTS facturas (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      pago_id INT NOT NULL, propuesta_id INT NOT NULL, cliente_id INT NOT NULL,
+      numero VARCHAR(40) NULL, fecha DATE NULL,
+      total_centimos INT NOT NULL DEFAULT 0,
+      estado ENUM('pendiente','enviando','creada','error') NOT NULL DEFAULT 'pendiente',
+      quipu_id VARCHAR(40) NULL, quipu_total_centimos INT NULL, quipu_stage VARCHAR(30) NULL,
+      error VARCHAR(500) NULL, aviso VARCHAR(300) NULL, intentos INT NOT NULL DEFAULT 0, proximo_intento DATETIME NULL,
+      correo_en DATETIME NULL, rectificativa VARCHAR(40) NULL, rectificada_en DATETIME NULL,
+      creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE KEY uq_fac_pago (pago_id), UNIQUE KEY uq_fac_numero (numero), INDEX idx_fac_estado (estado), INDEX idx_fac_prop (propuesta_id))`);
+    await agregaColumnaSiFalta('clientes', '`quipu_contacto`', 'VARCHAR(40) NULL');
+  })().catch(e => { _facturas = null; throw e; }));
+}
+async function quipuAjustes() {
+  try {
+    const [f] = await pool.query("SELECT valor FROM ajustes WHERE clave = 'fac_quipu'");
+    const v = f.length ? JSON.parse(f[0].valor) || {} : {};
+    return { activo: !!v.activo, cuenta: String(v.cuenta || '') };
+  } catch (e) { return { activo: false, cuenta: '' }; }
+}
+const quipuEncendido = async () => quipuClaves() && (await quipuAjustes()).activo;
+const quipuDia = v => { if (!v) return null; if (v instanceof Date) return v.getFullYear() + '-' + String(v.getMonth() + 1).padStart(2, '0') + '-' + String(v.getDate()).padStart(2, '0'); return String(v).slice(0, 10); };
+
+// ---------- Hablar con Quipu: de una en una, con pausa (límite de 5 cada 5 s), token de 2 horas
+let quipuToken = null, quipuUltima = 0, quipuCola = Promise.resolve();
+function quipuFetch(url, opc) {
+  const t = quipuCola.then(async () => {
+    const espera = quipuUltima + QUIPU_PAUSA_MS - Date.now(); if (espera > 0) await new Promise(r => setTimeout(r, espera));
+    quipuUltima = Date.now();
+    return fetch(url, Object.assign({ signal: AbortSignal.timeout(Number(process.env.QUIPU_TIEMPO_MS) || 25000) }, opc));
+  });
+  quipuCola = t.catch(() => {});
+  return t;
+}
+function quipuError(status, j, txt) {
+  const det = (j && Array.isArray(j.errors) ? j.errors.map(e => (e.source && e.source.pointer ? e.source.pointer.split('/').pop() + ': ' : '') + (e.detail || e.title || '')).filter(Boolean).join('; ') : '')
+    || (j && (j.error_description || j.error)) || '';
+  const e = new Error(txt || ('Quipu responde ' + status + (det ? ': ' + det : ''))); e.status = status; return e;
+}
+async function quipuTokenValido() {
+  if (quipuToken && quipuToken.hasta > Date.now() + 60000) return quipuToken.valor;
+  const basic = Buffer.from(process.env.QUIPU_APP_ID + ':' + process.env.QUIPU_APP_SECRET).toString('base64');
+  const r = await quipuFetch(QUIPU_BASE + '/oauth/token', { method: 'POST', body: 'grant_type=client_credentials&scope=ecommerce',
+    headers: { Authorization: 'Basic ' + basic, 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8', Accept: 'application/json' } });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.access_token) throw quipuError(r.status, j, 'Quipu no da acceso con QUIPU_APP_ID y QUIPU_APP_SECRET (responde ' + r.status + ')');
+  quipuToken = { valor: j.access_token, hasta: Date.now() + (Number(j.expires_in) || 7200) * 1000 };
+  return quipuToken.valor;
+}
+async function quipuApi(metodo, ruta, cuerpo, intento = 0) {
+  const tok = await quipuTokenValido(), aj = await quipuAjustes();
+  const url = QUIPU_BASE + (aj.cuenta ? '/' + encodeURIComponent(aj.cuenta) : '') + ruta;
+  const r = await quipuFetch(url, { method: metodo, body: cuerpo ? JSON.stringify(cuerpo) : undefined,
+    headers: { Authorization: 'Bearer ' + tok, Accept: 'application/vnd.quipu.v1+json', 'Content-Type': 'application/vnd.quipu.v1+json' } });
+  if (r.status === 401 && intento === 0) { quipuToken = null; return quipuApi(metodo, ruta, cuerpo, 1); }
+  if (r.status === 429 && intento < 3) { await new Promise(x => setTimeout(x, Math.max(QUIPU_PAUSA_MS * 4, 100))); return quipuApi(metodo, ruta, cuerpo, intento + 1); }
+  if (/\/download$/.test(ruta)) { if (!r.ok) throw quipuError(r.status, {}, 'Quipu no da el PDF (responde ' + r.status + ')'); return Buffer.from(await r.arrayBuffer()); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw quipuError(r.status, j);
+  return j;
+}
+const quipuDefinitivo = e => e && e.status >= 400 && e.status < 500 && ![408, 429].includes(e.status);   // Quipu dice que no (no se ha creado nada)
+
+// ---------- La factura de un pago: las líneas, el contacto y el número
+const quipuImporte = (centimos, modo) => modo === 'incluido' ? (Number(centimos) / 100 / (1 + IVA_TIPO / 100)).toFixed(4) : (Number(centimos) / 100).toFixed(2);
+function quipuNombreServicio(id) {
+  const s = (typeof SERVICIOS_WEB !== 'undefined' ? SERVICIOS_WEB : []).find(x => x.id === id);
+  return (s && s.t && s.t[1]) || String(id);
+}
+function quipuLineas(p) {
+  const modo = p.iva_modo || 'incluido';   // las propuestas de antes del 08/12 llevaban el IVA dentro
+  const iva = modo === 'sin' ? 0 : IVA_TIPO;
+  let servs = []; try { servs = JSON.parse(p.servicios || '[]'); } catch (e) {}
+  servs = (Array.isArray(servs) ? servs : []).map(s => typeof s === 'string' ? { id: s } : s);
+  const conPrecio = servs.length && servs.every(s => Number(s.precio_centimos) > 0);
+  const items = [];
+  if (conPrecio && p.iva_modo) {
+    servs.forEach(s => items.push({ concept: quipuNombreServicio(s.id), unitary_amount: quipuImporte(s.precio_centimos, modo), quantity: 1, vat_percent: iva }));
+    descuentosDe(p).filter(d => Number(d.centimos) > 0 && !d.sinDescuento).forEach(d => {
+      const concepto = d.tipo === 'promocion' ? 'Descuento: código ' + (d.codigo || '') : d.tipo === 'invitacion' ? 'Descuento por invitación' : d.tipo === 'saldo' ? 'Descuento: saldo de invitaciones' : 'Descuento';
+      items.push({ concept: concepto.trim(), unitary_amount: '-' + quipuImporte(d.centimos, modo), quantity: 1, vat_percent: iva });
+    });
+  } else {   // sin precio por servicio (propuestas antiguas): una línea con todo
+    const importe = modo === 'suma' && Number(p.base_centimos) > 0 ? (Number(p.base_centimos) / 100).toFixed(2) : quipuImporte(p.importe_centimos, modo === 'sin' ? 'sin' : 'incluido');
+    items.push({ concept: servs.length ? servs.map(s => quipuNombreServicio(s.id)).join(', ') : 'Servicios de asesoría fiscal', unitary_amount: importe, quantity: 1, vat_percent: iva });
+  }
+  return items;
+}
+function quipuNota(pg) {
+  if (pg.metodo === 'bizum') return 'Pagado por Bizum.';
+  if (pg.metodo === 'cripto') {
+    const red = (CRIPTO_REDES[pg.red] || {}).nombre, mon = (CRIPTO_MONEDAS[pg.moneda_cripto] || {}).sim;
+    return 'Pagado con ' + (pg.importe_cripto && mon ? String(pg.importe_cripto).replace('.', ',') + ' ' + mon : 'criptomonedas') + (red ? ' por la red ' + red : '') + '.' + (pg.hash_transaccion ? ' Transacción: ' + pg.hash_transaccion + '.' : '');
+  }
+  return '';
+}
+async function quipuContacto(cli) {
+  const doc = String(cli.numero_documento || '').replace(/[\s.\-]/g, '').toUpperCase();
+  if (!doc) { const e = new Error('Falta el DNI, NIE o pasaporte del cliente: se pide en su alta. Cuando lo tenga, pulsa «Reintentar».'); e.status = 422; throw e; }
+  if (cli.quipu_contacto) return cli.quipu_contacto;
+  let j = await quipuApi('GET', '/contacts?filter[tax_id]=' + encodeURIComponent(doc));
+  let c = (j.data || []).find(x => String(((x.attributes || {}).tax_id) || '').toUpperCase() === doc);
+  if (!c) {
+    const nombre = [cli.nombre, cli.apellidos].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim().slice(0, 120) || cli.correo;
+    const at = { name: nombre, tax_id: doc, document_type: cli.tipo_documento === 'pasaporte' ? 'passport' : 'NIF', country_code: 'ES', email: cli.correo };
+    if (cli.telefono) at.phone = cli.telefono;
+    j = await quipuApi('POST', '/contacts', { data: { type: 'contacts', attributes: at } });
+    c = j.data;
+  }
+  if (!c || !c.id) throw new Error('Quipu no ha devuelto el contacto');
+  await pool.execute('UPDATE clientes SET quipu_contacto = ? WHERE id = ?', [String(c.id), cli.id]);
+  return String(c.id);
+}
+// Número: serie-año-número (A-2026-0001), con la numeración de Facturación. Al cambiar de año, vuelve al 1.
+async function quipuReservarNumero() {
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [f] = await conn.query("SELECT clave, valor FROM ajustes WHERE clave IN ('fac_serie','fac_siguiente','fac_anio') FOR UPDATE");
+    const a = Object.fromEntries(f.map(x => [x.clave, x.valor]));
+    const anio = Number(hoyMadridISO().slice(0, 4)), serie = a.fac_serie || 'A';
+    let n = Math.max(1, parseInt(a.fac_siguiente, 10) || 1);
+    if (a.fac_anio && Number(a.fac_anio) !== anio) n = 1;
+    for (const [k, v] of [['fac_siguiente', String(n + 1)], ['fac_anio', String(anio)]])
+      await conn.execute('INSERT INTO ajustes (clave, valor) VALUES (?, ?) ON DUPLICATE KEY UPDATE valor = VALUES(valor)', [k, v]);
+    await conn.commit();
+    return { numero: serie + '-' + anio + '-' + String(n).padStart(4, '0'), n, anio };
+  } catch (e) { await conn.rollback().catch(() => {}); throw e; } finally { conn.release(); }
+}
+async function quipuLiberarNumero(numero) {   // Quipu no la ha creado: el número vuelve (si sigue siendo el último)
+  const m = /-(\d{4})-(\d+)$/.exec(String(numero || '')); if (!m) return;
+  await pool.execute("UPDATE ajustes SET valor = ? WHERE clave = 'fac_siguiente' AND valor = ? AND (SELECT v FROM (SELECT valor AS v FROM ajustes WHERE clave = 'fac_anio') x) = ?",
+    [String(Number(m[2])), String(Number(m[2]) + 1), m[1]]).catch(() => {});
+}
+async function quipuBuscar(numero) {
+  const j = await quipuApi('GET', '/invoices?filter[kind]=income&filter[q]=' + encodeURIComponent(numero));
+  return (j.data || []).find(x => (x.attributes || {}).number === numero) || null;
+}
+const quipuMarcar = (id, campos) => pool.query('UPDATE facturas SET ? WHERE id = ?', [campos, id]);
+
+// Una factura. Devuelve false si hay que parar la cola (Quipu no contesta, o no se sabe si la creó).
+async function quipuEmitir(fa) {
+  const [[p]] = await pool.execute('SELECT * FROM propuestas WHERE id = ?', [fa.propuesta_id]);
+  const [[cli]] = await pool.execute('SELECT * FROM clientes WHERE id = ?', [fa.cliente_id]);
+  const [[pg]] = await pool.execute('SELECT * FROM pagos WHERE id = ?', [fa.pago_id]);
+  if (!p || !cli || !pg) { await quipuMarcar(fa.id, { estado: 'error', error: 'No se encuentra la propuesta, el cliente o el pago' }); return true; }
+  const luego = new Date(Date.now() + Math.min(QUIPU_CADA_MS, 10 * 60 * 1000));
+  if (fa.estado === 'enviando' && fa.numero) {   // la vez anterior no se supo: ¿la tiene Quipu?
+    try { const ya = await quipuBuscar(fa.numero); if (ya) { await quipuCreada(fa, ya, p, cli); return true; } }
+    catch (e) { await quipuMarcar(fa.id, { error: 'Quipu no contesta: ' + e.message.slice(0, 300), proximo_intento: luego }); return false; }
+  }
+  const fallo = async e => {   // definitivo: Quipu no la tiene, así que el número (si lo había) vuelve y queda el motivo
+    if (fa.numero) await quipuLiberarNumero(fa.numero);
+    await quipuMarcar(fa.id, { estado: 'error', numero: null, fecha: null, error: e.message.slice(0, 480), intentos: fa.intentos + 1, proximo_intento: null });
+    quipuAvisarError(fa, e.message); return true;
+  };
+  // 09/12: quien paga antes de hacer el alta aún no nos ha dado su DNI, NIE o pasaporte. La factura espera, sin gastar número
+  // ni avisar a nadie, y se crea sola cuando lo tenga (la cola pasa cada 10 minutos y en cada pago)
+  if (!fa.numero && !String(cli.numero_documento || '').replace(/[\s.\-]/g, '')) {
+    if (fa.estado !== 'pendiente' || fa.error !== QUIPU_ESPERA_ALTA) await quipuMarcar(fa.id, { estado: 'pendiente', error: QUIPU_ESPERA_ALTA, proximo_intento: null });
+    return true;
+  }
+  let contacto;
+  try { contacto = await quipuContacto(cli); }
+  catch (e) {
+    if (quipuDefinitivo(e)) return fallo(e);
+    await quipuMarcar(fa.id, { error: 'Quipu no contesta: ' + e.message.slice(0, 300), intentos: fa.intentos + 1, proximo_intento: luego }); return false;
+  }
+  let numero = fa.numero, fecha = quipuDia(fa.fecha);
+  if (!numero) {
+    const r = await quipuReservarNumero(); numero = r.numero; fecha = hoyMadridISO();
+    try { await quipuMarcar(fa.id, { numero, fecha, estado: 'enviando', error: null }); fa = Object.assign({}, fa, { numero, fecha, estado: 'enviando' }); }
+    catch (e) { await quipuLiberarNumero(numero); await quipuMarcar(fa.id, { estado: 'error', error: 'El número ' + numero + ' ya lo tiene otra factura: revisa «Próximo número» en Numeración.' }); return true; }
+  }
+  const at = { kind: 'income', number: numero, issue_date: fecha || hoyMadridISO(), paid_at: fechaMadrid(new Date(pg.confirmado_en || pg.creado_en || Date.now())).fecha, tags: 'acros' };
+  if (at.paid_at > at.issue_date) at.paid_at = at.issue_date;
+  if (QUIPU_PAGO[pg.metodo]) at.payment_method = QUIPU_PAGO[pg.metodo];
+  const nota = quipuNota(pg); if (nota) at.notes = nota;
+  const cuerpo = { data: { type: 'invoices', attributes: at, relationships: { contact: { data: { id: contacto, type: 'contacts' } }, items: { data: quipuLineas(p).map(x => ({ type: 'book_entry_items', attributes: x })) } } } };
+  try {
+    const j = await quipuApi('POST', '/invoices', cuerpo);
+    await quipuCreada(Object.assign({}, fa, { numero }), j.data || {}, p, cli);
+    return true;
+  } catch (e) {
+    if (quipuDefinitivo(e)) return fallo(e);
+    await quipuMarcar(fa.id, { estado: 'enviando', error: 'Quipu no contesta: ' + e.message.slice(0, 300), intentos: fa.intentos + 1, proximo_intento: luego });
+    return false;
+  }
+}
+async function quipuCreada(fa, d, p, cli) {
+  const at = d.attributes || {}, total = Math.round(Number(at.total_amount) * 100);
+  const aviso = Number.isFinite(total) && total !== Number(fa.total_centimos || p.importe_centimos)
+    ? 'Quipu da un total de ' + eurosCorreo(total) + ' y se cobraron ' + eurosCorreo(fa.total_centimos || p.importe_centimos) + ': revísala en Quipu.' : null;
+  await quipuMarcar(fa.id, { estado: 'creada', numero: at.number || fa.numero, quipu_id: String(d.id || ''), quipu_total_centimos: Number.isFinite(total) ? total : null, quipu_stage: at.stage || null, error: null, aviso, proximo_intento: null });
+  if (aviso) avisarPagos('Revisa una factura en Quipu', aviso, { prioridad: 3, enlace: PANEL_URL + '/?s=facturacion' });
+  quipuCorreoCliente(fa.id).catch(e => console.error('Correo de la factura no enviado:', e.message));
+}
+function quipuAvisarError(fa, motivo) {
+  avisarPagos('Una factura no se ha podido crear en Quipu', String(motivo || '').slice(0, 300) + ' Míralo en Facturación.', { prioridad: 3, enlace: PANEL_URL + '/?s=facturacion' });
+}
+async function quipuCorreoCliente(facturaId) {
+  if (!brevoActivo()) return;
+  const [f] = await pool.execute('SELECT fa.id, fa.numero, fa.correo_en, fa.total_centimos, p.token, c.correo, c.nombre, c.estado FROM facturas fa JOIN propuestas p ON p.id = fa.propuesta_id JOIN clientes c ON c.id = fa.cliente_id WHERE fa.id = ?', [facturaId]);
+  const x = f[0]; if (!x || x.correo_en || !x.correo || x.estado !== 'activo') return;
+  const enlace = enlaceArea('area', x.token);
+  const c = plantillaCorreo({ cli: ['factura', { nombre: x.nombre, numero: ccB(x.numero), importe: ccB(eurosCorreo(x.total_centimos)) }],
+    titulo: 'Tu factura',
+    parrafos: [x.nombre ? `Hola, ${ESC_HTML(x.nombre)}:` : 'Hola:', `Ya tienes en tu área la factura <strong>${ESC_HTML(x.numero)}</strong> de tu pago de <strong>${eurosCorreo(x.total_centimos)}</strong>.`],
+    boton: enlace ? { texto: 'Ir a mi área', url: enlace } : null,
+  });
+  await enviarCorreo(x.correo, c.asunto || 'Tu factura de Acros', c.html, c.texto, { desde: 'asesor' });
+  await pool.execute('UPDATE facturas SET correo_en = NOW() WHERE id = ?', [x.id]);
+}
+
+// ---------- La cola: de una en una y en orden (los números van seguidos)
+let quipuEnMarcha = false, quipuOtraVez = false;
+async function quipuTrabajar() {
+  if (quipuEnMarcha) { quipuOtraVez = true; return; }
+  quipuEnMarcha = true;
+  try {
+    do {
+      quipuOtraVez = false;
+      if (!(await quipuEncendido())) break;
+      await asegurarFacturas();
+      const [env] = await pool.query("SELECT * FROM facturas WHERE estado = 'enviando' ORDER BY id");   // primero, lo que quedó sin saberse
+      let seguir = true;
+      for (const fa of env) if (!(await quipuEmitir(fa))) { seguir = false; break; }
+      if (!seguir) break;
+      const [pend] = await pool.query("SELECT fa.* FROM facturas fa JOIN clientes c ON c.id = fa.cliente_id WHERE fa.estado = 'pendiente' AND (fa.proximo_intento IS NULL OR fa.proximo_intento <= NOW()) AND NOT (fa.error <=> ? AND COALESCE(c.numero_documento, '') = '') ORDER BY fa.id LIMIT 20", [QUIPU_ESPERA_ALTA]);   // 09/12: sin las que siguen esperando el alta
+      for (const fa of pend) if (!(await quipuEmitir(fa))) { seguir = false; break; }
+      if (!seguir) break;
+    } while (quipuOtraVez);
+  } catch (e) { console.error('Facturas en Quipu:', e.message); }
+  finally { quipuEnMarcha = false; }
+}
+setInterval(() => { quipuTrabajar(); }, QUIPU_CADA_MS);
+// Al confirmarse un pago (desde correoPagoConfirmado): su factura, si Quipu está encendido
+async function facturaPorPago(pagoId) {
+  try {
+    if (!(await quipuEncendido())) return;
+    await asegurarFacturas();
+    const [f] = await pool.execute('SELECT pg.*, p.id AS propuesta_id, p.cliente_id, p.importe_centimos, p.iva_modo FROM pagos pg JOIN propuestas p ON p.id = pg.propuesta_id WHERE pg.id = ?', [pagoId]);
+    const x = f[0]; if (!x || x.estado !== 'confirmado' || !(Number(x.importe_centimos) > 0) || x.iva_modo === 'gratis') return;
+    if (Number(x.stripe_prueba) === 1) return;   // 09/12: un pago con tarjeta en las pruebas de Stripe no es de verdad: sin factura
+    const [ya] = await pool.execute("SELECT id FROM facturas WHERE propuesta_id = ? AND estado <> 'error'", [x.propuesta_id]);   // una por propuesta
+    if (ya.length) return;
+    await pool.execute('INSERT IGNORE INTO facturas (pago_id, propuesta_id, cliente_id, total_centimos) VALUES (?, ?, ?, ?)', [x.id, x.propuesta_id, x.cliente_id, x.importe_centimos]);
+    quipuTrabajar();
+  } catch (e) { console.error('Factura del pago ' + pagoId + ':', e.message); }
+}
+// Para el Área: la factura de una propuesta (solo si está creada)
+async function facturaDePropuesta(propuestaId) {
+  try { await asegurarFacturas(); const [f] = await pool.execute("SELECT numero FROM facturas WHERE propuesta_id = ? AND estado = 'creada' ORDER BY id DESC LIMIT 1", [propuestaId]); return f.length ? { numero: f[0].numero } : null; }
+  catch (e) { return null; }
+}
+async function facturasParaPanel() {
+  try {
+    await asegurarFacturas(); await asegurarDevoluciones().catch(() => {});
+    const [f] = await pool.query(`SELECT fa.id, fa.numero, fa.fecha, fa.total_centimos, fa.estado, fa.error, fa.aviso, fa.quipu_id, fa.rectificativa, fa.creado_en,
+        c.id AS cliente_id, TRIM(CONCAT(COALESCE(c.nombre, ''), ' ', COALESCE(c.apellidos, ''))) AS cliente, c.correo,
+        (SELECT COALESCE(SUM(d.importe_centimos), 0) FROM devoluciones d WHERE d.propuesta_id = fa.propuesta_id) AS devuelto
+      FROM facturas fa JOIN clientes c ON c.id = fa.cliente_id ORDER BY fa.id DESC LIMIT 200`);
+    return f.map(x => Object.assign(x, { fecha: quipuDia(x.fecha), devuelto: Number(x.devuelto) || 0 }));
+  } catch (e) { console.error('Facturas para el panel:', e.message); return []; }
+}
+async function quipuEstadoPanel() {
+  const aj = await quipuAjustes();
+  return { conectado: quipuClaves(), activo: aj.activo, cuenta: aj.cuenta };
+}
+
+// ---------- Rutas
+app.put('/api/admin/facturacion/quipu', requiereSesionAsesor, requiereRol('admin'), async (req, res) => {
+  const b = req.body || {}, cuenta = String(b.cuenta || '').trim();
+  if (cuenta && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(cuenta)) return res.status(400).json({ error: 'La cuenta de Quipu solo lleva letras, números, guiones y guiones bajos' });
+  try {
+    await pool.execute("INSERT INTO ajustes (clave, valor) VALUES ('fac_quipu', ?) ON DUPLICATE KEY UPDATE valor = VALUES(valor)", [JSON.stringify({ activo: !!b.activo, cuenta })]);
+    quipuToken = null;
+    if (b.activo) quipuTrabajar();
+    res.json(Object.assign({ ok: true }, await quipuEstadoPanel()));
+  } catch (e) { console.error('Quipu (ajustes):', e.message); res.status(500).json({ error: 'No se pudo guardar' }); }
+});
+app.post('/api/admin/facturacion/quipu/probar', requiereSesionAsesor, requiereRol('admin'), async (req, res) => {
+  if (!quipuClaves()) return res.status(409).json({ error: 'Faltan QUIPU_APP_ID y QUIPU_APP_SECRET en Railway' });
+  try {
+    quipuToken = null;
+    const j = await quipuApi('GET', '/numbering_series?filter[applicable_to]=invoices');
+    res.json({ ok: true, series: (j.data || []).map(s => ((s.attributes || {}).prefix || '').trim()).filter(Boolean) });
+  } catch (e) {
+    res.status(502).json({ error: e.status === 404 ? 'Quipu no encuentra esa cuenta: revisa «Cuenta de Quipu»' : e.message });
+  }
+});
+app.post('/api/admin/facturas/:id(\\d+)/reintentar', requiereSesionAsesor, requiereRol('admin'), async (req, res) => {
+  try {
+    await asegurarFacturas();
+    const [r] = await pool.execute("UPDATE facturas SET estado = 'pendiente', error = NULL, proximo_intento = NULL WHERE id = ? AND estado = 'error'", [Number(req.params.id)]);
+    if (!r.affectedRows) return res.status(409).json({ error: 'Esa factura no está pendiente de reintentar' });
+    quipuTrabajar();
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ error: 'No se pudo' }); }
+});
+app.post('/api/admin/facturas/:id(\\d+)/rectificativa', requiereSesionAsesor, requiereRol('admin'), async (req, res) => {
+  const numero = String((req.body || {}).numero || '').trim().slice(0, 40);
+  if (!numero) return res.status(400).json({ error: 'Escribe el número de la rectificativa que has hecho en Quipu' });
+  try {
+    await asegurarFacturas();
+    const [r] = await pool.execute("UPDATE facturas SET rectificativa = ?, rectificada_en = NOW() WHERE id = ? AND estado = 'creada'", [numero, Number(req.params.id)]);
+    if (!r.affectedRows) return res.status(404).json({ error: 'Factura no encontrada' });
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ error: 'No se pudo guardar' }); }
+});
+async function enviarPdfFactura(res, fa) {
+  const pdf = await quipuApi('GET', '/invoices/' + encodeURIComponent(fa.quipu_id) + '/download');
+  res.set({ 'Content-Type': 'application/pdf', 'Content-Disposition': 'attachment; filename="Factura ' + String(fa.numero).replace(/[^A-Za-z0-9-]/g, '') + '.pdf"', 'Cache-Control': 'no-store' });
+  res.send(pdf);
+}
+app.get('/api/admin/facturas/:id(\\d+)/pdf', requiereSesionAsesor, requiereRol('admin'), async (req, res) => {
+  try {
+    await asegurarFacturas();
+    const [f] = await pool.execute("SELECT * FROM facturas WHERE id = ? AND estado = 'creada'", [Number(req.params.id)]);
+    if (!f.length) return res.status(404).json({ error: 'Factura no encontrada' });
+    await enviarPdfFactura(res, f[0]);
+  } catch (e) { console.error('PDF de la factura:', e.message); res.status(502).json({ error: 'Quipu no ha dado el PDF ahora mismo' }); }
+});
+app.get('/api/propuestas/:token/factura', async (req, res) => {
+  const conn = await pool.getConnection();
+  try {
+    await asegurarFacturas();
+    const p = await propuestaVigente(conn, req.params.token);
+    if (!p) return res.status(404).json({ error: 'Propuesta no encontrada' });
+    const [f] = await conn.execute("SELECT * FROM facturas WHERE propuesta_id = ? AND estado = 'creada' ORDER BY id DESC LIMIT 1", [p.id]);
+    if (!f.length || !quipuClaves()) return res.status(404).json({ error: 'Esta propuesta aún no tiene factura' });
+    await enviarPdfFactura(res, f[0]);
+  } catch (e) { console.error('PDF de la factura (cliente):', e.message); if (!res.headersSent) res.status(502).json({ error: 'No hemos podido traer tu factura ahora mismo. Prueba en un rato.' }); }
+  finally { conn.release(); }
+});
+// «Mis facturas» (ajustes del Área): las de sus pagos, ya creadas en Quipu
+app.get('/api/clientes/facturas', requiereSesionCliente, async (req, res) => {
+  try {
+    if (!quipuClaves()) return res.json({ facturas: [] });
+    await asegurarFacturas();
+    const [f] = await pool.execute("SELECT id, numero, fecha, total_centimos FROM facturas WHERE cliente_id = ? AND estado = 'creada' ORDER BY id DESC", [req.cliente.id]);
+    res.json({ facturas: f.map(x => ({ id: x.id, numero: x.numero, fecha: quipuDia(x.fecha), total_centimos: x.total_centimos })) });
+  } catch (e) { console.error('Facturas del cliente:', e.message); res.status(500).json({ error: 'No hemos podido cargar tus facturas' }); }
+});
+app.get('/api/clientes/facturas/:id(\\d+)/pdf', requiereSesionCliente, async (req, res) => {
+  try {
+    await asegurarFacturas();
+    const [f] = await pool.execute("SELECT * FROM facturas WHERE id = ? AND cliente_id = ? AND estado = 'creada'", [Number(req.params.id), req.cliente.id]);
+    if (!f.length || !quipuClaves()) return res.status(404).json({ error: 'Factura no encontrada' });
+    await enviarPdfFactura(res, f[0]);
+  } catch (e) { console.error('PDF de la factura (cliente):', e.message); if (!res.headersSent) res.status(502).json({ error: 'No hemos podido traer tu factura ahora mismo. Prueba en un rato.' }); }
+});
+
+// ================================================================
+// 08/12/2026 (Bernardo): EL LECTOR DE INFORMES (Acros 11) DENTRO DE ACROS.
+//  - Página pública acrosfi.es/lector (la monta este servidor; ruta del Worker acrosfi.es/lector*): gratis y para
+//    cualquiera. El PDF se lee en el navegador de quien lo sube y no se guarda nada. La gobiernan los interruptores de
+//    Web → «Lector de Informes» (apagado, la página no existe). Sus textos, en «Editar la web». Para la IA, la entrada va
+//    escrita en el HTML (título, descripción, JSON-LD y «Cómo funciona»), no la pinta el script.
+//  - Al subir un informe en PDF a la ficha, el servidor lo lee en un hilo aparte (lector/trabajador.js, para no parar el
+//    servidor) y guarda en ESA fila de «entregas» solo lo que hace falta (lectura): ejercicio, páginas, las tres cifras
+//    del resumen, avisos y si cuadra. Ni el PDF leído ni nada suyo se queda en memoria compartida o en caché por nombre:
+//    ningún cruce de datos entre clientes («sería catastrófico»).
+//  - El asesor revisa siempre: el cliente ve las dos frases encima de su informe solo cuando el asesor pulsa «Enseñárselo»
+//    (entonces se rellena entregas.resumen) y su pago está confirmado (el Área no recibe informes sin pago).
+//  - «Para la renta» (solo el equipo): la misma pantalla del lector, en el panel (GET /lector/renta, dentro de un marco del
+//    panel; el PDF se lo pasa el panel, que lo baja con la sesión del asesor). El cliente no la ve.
+//  - Automatizaciones → «Final del servicio»: las casillas de la renta (qué líneas del resumen del PDF suma cada una;
+//    solo está confirmado que el staking va a la 0033) y las frases que lee el cliente.
+//  - Automatizaciones → «Reconocer archivos»: cómo es el informe fiscal de cada exchange (formatos_archivo, tipo
+//    'informe_fiscal': la plataforma y unos textos de sus dos primeras páginas). La lista es pública (no lleva datos de
+//    nadie): el lector la compara en el navegador y avisa de que con ese informe se rellenaría mal la renta.
+// ================================================================
+const LECTOR_DIR = require('path').join(__dirname, 'lector');
+const LECTOR_V = '20261208b';   // para que el navegador pida los archivos nuevos cuando cambien
+const LECTOR_MAX_MS = Number(process.env.LECTOR_MAX_MS) || 120000;       // un PDF que tarda más de 2 minutos se deja
+let lectorBuscadorMod = null;   // el buscador de Acros 11: solo funciones puras, no guarda nada entre llamadas
+const lectorB = () => lectorBuscadorMod || (lectorBuscadorMod = require('./lector/buscador_cointracking.js'));
+const lectorJson = v => { if (v == null) return null; if (typeof v === 'object') return v; try { return JSON.parse(v); } catch (e) { return null; } };
+
+// El logo y los iconos de la página, los mismos que pinta el script (se leen una vez de lector_app.js)
+const LECTOR_PIEZAS = (() => {
+  try {
+    const s = require('fs').readFileSync(require('path').join(LECTOR_DIR, 'lector_app.js'), 'utf8');
+    const logo = (s.match(/const LOGO = '([^']+)'/) || [])[1] || '';
+    const ico = {}; const re = /\n\s{4}(\w+): '(<svg[^']+)'/g; let m; while ((m = re.exec(s))) ico[m[1]] = m[2];
+    return { logo, ico };
+  } catch (e) { console.error('Lector: no se pudo leer lector_app.js:', e.message); return { logo: '', ico: {} }; }
+})();
+
+// ---------------- Lo que decide el panel
+const LECTOR_SECCIONES = [['renta', 'Para la renta', 'Las cifras que van a la declaración, casilla a casilla'], ['buscar', 'Buscar una cifra', 'Pedir cualquier cifra, escribiéndola o con campos'],
+  ['cifras', 'Cifras clave', 'El catálogo de cifras, para marcar las que interesan'], ['radiografia', 'Radiografía', 'Lo que el informe cuenta sin que se le pregunte'],
+  ['comprobaciones', 'Comprobaciones', 'Si el informe cuadra, y sus 39 líneas'], ['comparar', 'Comparar años', 'Dos informes, concepto a concepto']];
+const LECTOR_AVISO_DEF = 'Si rellenas la renta con la información de este informe, estarás rellenando información incorrecta. Asegúrate de realizar un informe FIFO completo entre todas tus plataformas para poder rellenar la información correctamente. Evita cometer errores con Hacienda.';
+const LECTOR_WEB_DEF = () => ({ activo: true, secciones: Object.fromEntries(LECTOR_SECCIONES.map(([k]) => [k, true])), desde_simulacros: true, hacia_simulacros: true,
+  guia: { activo: true, texto: 'Cómo poner estas cifras en Renta Web, paso a paso', articulo_id: null }, aviso: { activo: true, texto: LECTOR_AVISO_DEF }, version: 0, publicado_por: null, publicado_en: null });
+const LECTOR_BASES = { ahorro: 'Ahorro', general: 'General', depende: 'Según el caso', ninguna: 'Fuera de la renta' };
+// Las frases del cliente (Acros 11, decisión del 29/11: en pasado y con el ejercicio). {ejercicio}, {resultado}, {ingresos}, {staking}
+const LECTOR_FRASES_DEF = {
+  es: { gano: 'En el ejercicio {ejercicio} ganaste {resultado} con tus operaciones.', perdio: 'En el ejercicio {ejercicio} perdiste {resultado} con tus operaciones.',
+    cero: 'En el ejercicio {ejercicio} tus operaciones no dieron ni ganancia ni pérdida.', ingresos: 'En el ejercicio {ejercicio} ingresaste criptos por valor de {ingresos}.',
+    ingresos_staking: 'En el ejercicio {ejercicio} ingresaste criptos por valor de {ingresos}, de los cuales {staking} son de staking.',
+    ingresos_todo_staking: 'En el ejercicio {ejercicio} ingresaste criptos por valor de {ingresos}, todo de staking.' },
+  en: { gano: 'In {ejercicio} you made {resultado} on your trades.', perdio: 'In {ejercicio} you lost {resultado} on your trades.', cero: 'In {ejercicio} your trades came out even.',
+    ingresos: 'In the {ejercicio} tax year you received crypto worth {ingresos}.', ingresos_staking: 'In the {ejercicio} tax year you received crypto worth {ingresos}, of which {staking} came from staking.',
+    ingresos_todo_staking: 'In the {ejercicio} tax year you received crypto worth {ingresos}, all of it from staking.' },
+};
+const LECTOR_FRASES_NOMBRES = [['gano', 'Si ganó con sus operaciones'], ['perdio', 'Si perdió'], ['cero', 'Si no ganó ni perdió'], ['ingresos', 'Ingresos sin staking'],
+  ['ingresos_staking', 'Ingresos con una parte de staking'], ['ingresos_todo_staking', 'Ingresos que son todo staking']];
+function lectorCasillasDef() {   // las de Acros 11 (DESTINOS_RENTA); confirmadas, las monedas una a una y el staking en la 0033
+  return lectorB().DESTINOS_RENTA.map(d => ({ id: d.id, casillas: d.casillas, nombre: d.nombre, base: d.base, claves: d.claves.slice(), confirmada: d.id === 'gp_monedas' || d.id === 'rcm' }));
+}
+// Las 39 líneas del resumen del PDF (páginas 2 y 3) que puede sumar una casilla, con un nombre legible
+const LECTOR_LINEAS = (() => {
+  try {
+    const w = {}; new Function('window', require('fs').readFileSync(require('path').join(LECTOR_DIR, 'ejemplo.js'), 'utf8'))(w);
+    const E_ = (w.EJEMPLO_CT && w.EJEMPLO_CT.resumen_etiquetas) || {};
+    const grupo = k => ({ contado: 'Operaciones al contado', regalos: 'Regalos enviados', nft: 'NFT', derivados: 'Margen, derivados y futuros', caja: 'Recuadro 1', ingresos: 'Ingresos', no_imponibles: 'No imponibles', otros: 'Otros' }[k.split('.')[0]] || '');
+    const limpia = (k, t) => { t = String(t || k).replace(/:\s*$/, '').replace(/^Suma de /, '').replace(/^Ganancias\/pérdidas de capital realizadas por /, ''); t = t.charAt(0).toUpperCase() + t.slice(1);
+      return /^(Precio de venta|Costes de adquisición|Ganancias\/pérdidas de capital)$/.test(t) ? t + ' (' + grupo(k).toLowerCase() + ')' : t; };
+    return Object.keys(E_).map(k => [k, limpia(k, E_[k])]);
+  } catch (e) { console.error('Lector: no se pudieron leer las líneas del resumen:', e.message); return []; }
+})();
+const LECTOR_EJEMPLO = (() => {   // las cifras del informe inventado de Acros 11, para las vistas previas del panel
+  try { const w = {}; new Function('window', require('fs').readFileSync(require('path').join(LECTOR_DIR, 'ejemplo.js'), 'utf8'))(w); const r = lectorB().resumenCliente(w.EJEMPLO_CT, 'es'); return { ejercicio: r.ejercicio, resultado: r.resultado, ingresos: r.ingresos, staking: r.staking }; }
+  catch (e) { return { ejercicio: 2025, resultado: 2577.6, ingresos: 525.22, staking: 147.22 }; }
+})();
+
+let lectorListo = null;
+function asegurarLector() {
+  if (!lectorListo) lectorListo = (async () => {
+    await agregaColumnaSiFalta('entregas', '`lectura`', 'JSON NULL');          // lo leído del PDF al subirlo (solo de ese informe)
+    await agregaColumnaSiFalta('entregas', '`ensenado_en`', 'DATETIME NULL');  // cuándo el asesor le enseñó las dos frases al cliente
+    await agregaColumnaSiFalta('entregas', '`ensenado_por`', 'INT NULL');
+    // La huella del informe fiscal de cada exchange (la de la muestra de Acros 11: el nombre de la plataforma). Una sola vez.
+    const [ya] = await pool.query("SELECT valor FROM ajustes WHERE clave = 'lector_huellas_semilla'");
+    if (!ya.length) {
+      for (const [p, t] of [['Bit2Me', 'bit2me'], ['Binance', 'binance'], ['Coinbase', 'coinbase'], ['Kraken', 'kraken'], ['Crypto.com', 'crypto.com'], ['Bitpanda', 'bitpanda'],
+        ['KuCoin', 'kucoin'], ['OKX', 'okx'], ['Bybit', 'bybit'], ['Bitvavo', 'bitvavo'], ['Revolut', 'revolut'], ['eToro', 'etoro']])
+        await pool.execute("INSERT INTO formatos_archivo (exchange, tipo, columnas, archivos, hojas, extensiones, nota, origen) VALUES (?, 'informe_fiscal', ?, '[]', '[]', 'pdf', ?, 'semilla')", [p, JSON.stringify([t]), 'Informe fiscal en PDF']);
+      await pool.execute("INSERT INTO ajustes (clave, valor) VALUES ('lector_huellas_semilla', '1') ON DUPLICATE KEY UPDATE valor = valor");
+    }
+  })().catch(e => { lectorListo = null; throw e; });
+  return lectorListo;
+}
+
+// Configuración (en ajustes), con una copia de 10 s para la página pública
+const lectorCache = { web: null, final: null, cuando: 0 };
+function lectorInvalidar() { lectorCache.cuando = 0; }
+async function lectorCargar() {
+  if (Date.now() - lectorCache.cuando < 10000 && lectorCache.web) return lectorCache;
+  const [f] = await pool.query("SELECT clave, valor FROM ajustes WHERE clave IN ('lector_web', 'lector_final')");
+  const v = k => lectorJson((f.find(x => x.clave === k) || {}).valor) || {};
+  const w = v('lector_web'), d = LECTOR_WEB_DEF();
+  lectorCache.web = Object.assign(d, w, { secciones: Object.assign(d.secciones, w.secciones || {}), guia: Object.assign(d.guia, w.guia || {}), aviso: Object.assign(d.aviso, w.aviso || {}) });
+  const fi = v('lector_final');
+  lectorCache.final = { casillas: Array.isArray(fi.casillas) && fi.casillas.length ? fi.casillas : lectorCasillasDef(), reparto_confirmado: !!fi.reparto_confirmado,
+    confirmado_por: fi.confirmado_por || null, confirmado_en: fi.confirmado_en || null,
+    frases: { es: Object.assign({}, LECTOR_FRASES_DEF.es, (fi.frases || {}).es || {}), en: Object.assign({}, LECTOR_FRASES_DEF.en, (fi.frases || {}).en || {}) } };
+  lectorCache.cuando = Date.now();
+  return lectorCache;
+}
+const lectorWeb = async () => (await lectorCargar()).web;
+const lectorFinal = async () => (await lectorCargar()).final;
+async function lectorHuellas() {
+  const [f] = await pool.query("SELECT exchange, columnas FROM formatos_archivo WHERE tipo = 'informe_fiscal' ORDER BY exchange");
+  return f.map(x => ({ plataforma: x.exchange, textos: (lectorJson(x.columnas) || []).map(String).filter(Boolean).slice(0, 12) })).filter(x => x.textos.length);
+}
+async function lectorGuiaUrl(g) {   // el enlace a la guía, solo si el artículo elegido está publicado
+  if (!g || !g.activo || !g.articulo_id || !String(g.texto || '').trim()) return null;
+  const [f] = await pool.execute('SELECT tipo, slug FROM articulos WHERE id = ? AND publicado IS NOT NULL', [Number(g.articulo_id)]);
+  return f.length && ART_RUTA[f[0].tipo] ? { texto: String(g.texto).trim().slice(0, 140), url: ART_RUTA[f[0].tipo] + '/' + f[0].slug } : null;
+}
+
+// ---------------- Las frases que lee el cliente (con las del panel)
+const lectorEurEs = v => { const [e, d] = Math.abs(v).toFixed(2).split('.'); return e.replace(/\B(?=(\d{3})+(?!\d))/g, '.') + ',' + d + ' €'; };
+const lectorEurEn = v => '€' + Math.abs(v).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+function frasesLector(a, idioma, fin) {
+  const T = (fin && fin.frases && fin.frases[idioma]) || LECTOR_FRASES_DEF[idioma] || LECTOR_FRASES_DEF.es;
+  const imp = v => '<b>' + (idioma === 'en' ? lectorEurEn(Number(v) || 0) : lectorEurEs(Number(v) || 0)) + '</b>';
+  const pon = t => ESC_HTML(String(t || '')).replace(/\{ejercicio\}/g, ESC_HTML(String(a.ejercicio || ''))).replace(/\{resultado\}/g, imp(a.resultado)).replace(/\{ingresos\}/g, imp(a.ingresos)).replace(/\{staking\}/g, imp(a.staking));
+  const f = [], r = Number(a.resultado), ing = Number(a.ingresos) || 0, st = Number(a.staking) || 0;
+  if (isFinite(r)) f.push(pon(r > 0 ? T.gano : r < 0 ? T.perdio : T.cero));
+  if (ing > 0) f.push(pon(st > 0 && st < ing ? T.ingresos_staking : st > 0 ? T.ingresos_todo_staking : T.ingresos));
+  return f.filter(Boolean);
+}
+// Para el Área: a cada informe con resumen del lector se le ponen sus frases (es y en), con las frases de ahora
+async function entregasConFrases(filas) {
+  if (!Array.isArray(filas) || !filas.some(e => e && e.resumen)) return filas;
+  let fin = null; try { fin = await lectorFinal(); } catch (e) { /* con las de siempre */ }
+  for (const e of filas) {
+    const r = lectorJson(e.resumen); if (!r || !Array.isArray(r.anios)) continue;
+    r.anios.forEach(a => { if (a && typeof a.resultado === 'number') a.frases = { es: frasesLector(a, 'es', fin), en: frasesLector(a, 'en', fin) }; });
+    e.resumen = r;
+  }
+  return filas;
+}
+// Para la ficha: lo leído de cada PDF y lo que leería el cliente
+async function lectorParaFicha(filas) {
+  if (!Array.isArray(filas) || !filas.length) return filas;
+  let fin = null; try { fin = await lectorFinal(); } catch (e) { /* con las de siempre */ }
+  for (const e of filas) {
+    const l = lectorJson(e.lectura); e.lectura = l; e.resumen = lectorJson(e.resumen);
+    if (l && l.estado === 'leido' && l.es_ct && l.resumen_ok) e.frases_cliente = frasesLector({ ejercicio: l.ejercicio, resultado: l.resultado, ingresos: l.ingresos, staking: l.staking }, 'es', fin);
+  }
+  return filas;
+}
+
+// ---------------- Leer un PDF en un hilo aparte (pdf.js trabaja en el hilo que lo llama: así el servidor no se para)
+const lectorTurnos = { enCurso: 0, espera: [] };
+function lectorTurno(fn) {   // a lo sumo dos lecturas a la vez
+  return new Promise((ok, mal) => {
+    const ir = () => { lectorTurnos.enCurso++; fn().then(ok, mal).finally(() => { lectorTurnos.enCurso--; const s = lectorTurnos.espera.shift(); if (s) s(); }); };
+    if (lectorTurnos.enCurso < 2) ir(); else lectorTurnos.espera.push(ir);
+  });
+}
+function lectorEnHilo(buffer, nombre) {
+  return lectorTurno(() => new Promise((ok, mal) => {
+    const { Worker } = require('worker_threads');
+    // Solo en las pruebas (ACROS_PRUEBAS=1; en Railway no existe): un «PDF» que empieza así es el informe inventado de Acros 11
+    const ejemplo = process.env.ACROS_PRUEBAS === '1' && Buffer.from(buffer.slice(0, 18)).toString('latin1') === '%PDF-ACROS-EJEMPLO';
+    const w = new Worker(require('path').join(LECTOR_DIR, 'trabajador.js'), { workerData: { datos: ejemplo ? null : buffer, nombre: String(nombre || '').slice(0, 180), ejemplo }, resourceLimits: { maxOldGenerationSizeMb: 1024 } });
+    let hecho = false; const fin = (f, v) => { if (hecho) return; hecho = true; clearTimeout(t); f(v); w.terminate().catch(() => {}); };
+    const t = setTimeout(() => fin(mal, new Error('El PDF ha tardado demasiado en leerse')), LECTOR_MAX_MS);
+    w.once('message', m => fin(ok, m));
+    w.once('error', e => fin(mal, e));
+    w.once('exit', c => fin(mal, new Error('El lector se ha parado (' + c + ')')));
+  }));
+}
+async function leerEntrega(id, buffer, nombre) {
+  await pool.execute('UPDATE entregas SET lectura = ? WHERE id = ?', [JSON.stringify({ estado: 'leyendo', inicio: new Date().toISOString() }), id]);
+  let r;
+  try { r = await lectorEnHilo(buffer, nombre); } catch (e) { r = { ok: false, error: String(e && e.message || e).slice(0, 300) }; }
+  const lectura = Object.assign({}, r, { estado: r && r.ok ? 'leido' : 'error', leido_en: new Date().toISOString() });
+  delete lectura.ok;
+  await pool.execute('UPDATE entregas SET lectura = ? WHERE id = ?', [JSON.stringify(lectura), id]);
+  return lectura;
+}
+// Desde la subida del informe (y «Volver a leer»): se apunta «leyendo» antes de contestar y se lee sin esperar; la ficha mira
+// cada pocos segundos (GET …/lectura) y se repinta al terminar. Así ni la subida espera ni se queda una conexión ocupada.
+async function lectorEmpezar(id, buffer, nombre) {
+  await asegurarLector();
+  await pool.execute('UPDATE entregas SET lectura = ? WHERE id = ?', [JSON.stringify({ estado: 'leyendo', inicio: new Date().toISOString() }), id]);
+  leerEntrega(id, buffer, nombre).catch(e => console.error('Lector (informe ' + id + '):', e.message));
+  return { estado: 'leyendo' };
+}
+async function lectorTrasSubir(id, buffer, tipo, nombre) {
+  if (tipo !== 'application/pdf') return null;
+  try { return await lectorEmpezar(id, buffer, nombre); } catch (e) { console.error('Lector:', e.message); return null; }
+}
+setTimeout(() => asegurarLector().catch(e => console.error('Lector (preparar):', e.message)), 3000);   // las columnas nuevas, desde el arranque
+
+// ---------------- Rutas del equipo
+app.post('/api/admin/entregas/:id/leer', requiereSesionAsesor, async (req, res) => {   // «Leerlo ahora» o «Volver a leer»
+  const id = Number(req.params.id);
+  try {
+    await asegurarLector();
+    const [f] = await pool.execute('SELECT id, tipo, clave_r2, nombre_archivo FROM entregas WHERE id = ?', [id]);
+    if (!f.length) return res.status(404).json({ error: 'Informe no encontrado' });
+    if (f[0].tipo !== 'application/pdf') return res.status(400).json({ error: 'Solo se leen los informes en PDF' });
+    const { buffer } = await bajarDeR2(f[0].clave_r2);
+    res.json({ ok: true, lectura: await lectorEmpezar(id, buffer, f[0].nombre_archivo) });
+  } catch (e) { console.error('Lector (volver a leer):', e.message); res.status(500).json({ error: 'No se ha podido leer el informe' }); }
+});
+app.get('/api/admin/entregas/:id/lectura', requiereSesionAsesor, async (req, res) => {   // la ficha lo mira mientras se lee
+  try { const [f] = await pool.execute('SELECT lectura FROM entregas WHERE id = ?', [Number(req.params.id)]); if (!f.length) return res.status(404).json({ error: 'Informe no encontrado' }); res.json({ lectura: lectorJson(f[0].lectura) }); }
+  catch (e) { res.status(500).json({ error: 'No se pudo mirar' }); }
+});
+app.post('/api/admin/entregas/:id/ensenar', requiereSesionAsesor, async (req, res) => {   // «Enseñárselo a Ana» / «Dejar de enseñárselo»
+  const id = Number(req.params.id), si = !!(req.body && req.body.ensenar);
+  try {
+    await asegurarLector();
+    const [f] = await pool.execute('SELECT id, lectura FROM entregas WHERE id = ?', [id]);
+    if (!f.length) return res.status(404).json({ error: 'Informe no encontrado' });
+    if (si) {
+      const l = lectorJson(f[0].lectura);
+      if (!l || l.estado !== 'leido' || !l.es_ct || !l.resumen_ok) return res.status(409).json({ error: 'Este informe no tiene las dos frases: su resumen no se ha podido leer' });
+      const resumen = { tipo: 'pyg', origen: 'lector', anios: [{ ejercicio: Number(l.ejercicio) || null, resultado: Number(l.resultado) || 0, ingresos: Number(l.ingresos) || 0, staking: Number(l.staking) || 0 }] };
+      await pool.execute('UPDATE entregas SET resumen = ?, ensenado_en = NOW(), ensenado_por = ? WHERE id = ?', [JSON.stringify(resumen), req.asesor.id, id]);
+    } else await pool.execute('UPDATE entregas SET resumen = NULL, ensenado_en = NULL, ensenado_por = NULL WHERE id = ?', [id]);
+    res.json({ ok: true });
+  } catch (e) { console.error('Lector (enseñar):', e.message); res.status(500).json({ error: 'No se pudo guardar' }); }
+});
+
+// Web → «Lector de Informes»
+const puedeLectorWeb = requiereRol('jefe', 'encargado', 'marketing');
+app.get('/api/admin/lector', requiereSesionAsesor, puedeLectorWeb, async (req, res) => {
+  try {
+    await asegurarLector(); lectorInvalidar();
+    const web = await lectorWeb();
+    const [arts] = await pool.query('SELECT id, tipo, slug, estado, borrador, publicado FROM articulos ORDER BY (publicado IS NULL), COALESCE(actualizado_publico_en, publicado_en) DESC, id DESC LIMIT 400');
+    const articulos = arts.map(a => { const d = lectorJson(a.publicado) || lectorJson(a.borrador) || {}; return { id: a.id, tipo: a.tipo, titulo: String(d.titulo || a.slug).slice(0, 140), publicado: !!a.publicado }; });
+    const [[h]] = await pool.query("SELECT COUNT(*) n FROM formatos_archivo WHERE tipo = 'informe_fiscal'");
+    const url = (process.env.BLOG_URL || process.env.SITE_URL || 'https://acrosfi.es').replace(/\/+$/, '') + '/lector';
+    res.json({ config: web, secciones: LECTOR_SECCIONES, articulos, huellas: h.n, guia_url: (await lectorGuiaUrl(web.guia) || {}).url || null, url });
+  } catch (e) { console.error('Lector (panel):', e.message); res.status(500).json({ error: 'No se pudo cargar el lector' }); }
+});
+app.put('/api/admin/lector', requiereSesionAsesor, puedeLectorWeb, async (req, res) => {
+  const b = req.body || {};
+  try {
+    await asegurarLector(); lectorInvalidar();
+    const ant = await lectorWeb();
+    const t = (v, max, def) => { const s = typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max) : ''; return s || def; };
+    const sec = {}; LECTOR_SECCIONES.forEach(([k]) => { sec[k] = !(b.secciones && b.secciones[k] === false); });
+    const art = b.guia && b.guia.articulo_id ? Number(b.guia.articulo_id) : null;
+    if (art) { const [x] = await pool.execute('SELECT id FROM articulos WHERE id = ?', [art]); if (!x.length) return res.status(400).json({ error: 'Ese artículo ya no existe' }); }
+    const c = { activo: b.activo !== false, secciones: sec, desde_simulacros: b.desde_simulacros !== false, hacia_simulacros: b.hacia_simulacros !== false,
+      guia: { activo: !!(b.guia && b.guia.activo), texto: t(b.guia && b.guia.texto, 140, ant.guia.texto), articulo_id: art },
+      aviso: { activo: !!(b.aviso && b.aviso.activo), texto: t(b.aviso && b.aviso.texto, 600, LECTOR_AVISO_DEF) },
+      version: (Number(ant.version) || 0) + 1, publicado_por: req.asesor.nombre || null, publicado_en: new Date().toISOString() };
+    await pool.execute("INSERT INTO ajustes (clave, valor) VALUES ('lector_web', ?) ON DUPLICATE KEY UPDATE valor = VALUES(valor)", [JSON.stringify(c)]);
+    lectorInvalidar();
+    res.json({ ok: true, config: c, guia_url: (await lectorGuiaUrl(c.guia) || {}).url || null });
+  } catch (e) { console.error('Lector (guardar):', e.message); res.status(500).json({ error: 'No se pudo guardar' }); }
+});
+
+// Automatizaciones → «Final del servicio»: las casillas de la renta y las frases del cliente
+const puedeFinal = requiereRol('jefe');
+app.get('/api/admin/lector/final', requiereSesionAsesor, puedeFinal, async (req, res) => {
+  try {
+    await asegurarLector(); lectorInvalidar();
+    res.json(Object.assign({}, await lectorFinal(), { casillas_def: lectorCasillasDef(), frases_def: LECTOR_FRASES_DEF, frases_nombres: LECTOR_FRASES_NOMBRES, bases: LECTOR_BASES, lineas: LECTOR_LINEAS, ejemplo: LECTOR_EJEMPLO,
+      vista: { es: frasesLector(LECTOR_EJEMPLO, 'es', await lectorFinal()), en: frasesLector(LECTOR_EJEMPLO, 'en', await lectorFinal()) } }));
+  } catch (e) { console.error('Final del servicio:', e.message); res.status(500).json({ error: 'No se pudo cargar' }); }
+});
+app.put('/api/admin/lector/final', requiereSesionAsesor, puedeFinal, async (req, res) => {
+  const b = req.body || {};
+  try {
+    await asegurarLector(); lectorInvalidar();
+    const ant = await lectorFinal(), validas = new Set(LECTOR_LINEAS.map(([k]) => k)), ids = new Set();
+    const tx = (v, max) => typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max) : '';
+    let casillas = ant.casillas;
+    if (Array.isArray(b.casillas)) {
+      casillas = b.casillas.slice(0, 20).map((d, i) => {
+        let id = String((d && d.id) || '').toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 30) || 'casilla_' + (i + 1);
+        while (ids.has(id)) id += '_'; ids.add(id);
+        const prev = ant.casillas.find(x => x.id === id);
+        const claves = [...new Set((Array.isArray(d && d.claves) ? d.claves : []).map(String).filter(k => validas.has(k)))].slice(0, 20);
+        const fila = { id, casillas: tx(d && d.casillas, 60), nombre: tx(d && d.nombre, 140) || 'Casilla sin nombre', base: LECTOR_BASES[d && d.base] ? d.base : 'depende', claves };
+        // lo que se cambia deja de estar confirmado (hasta «Confirmar el reparto»), salvo que no cambie nada
+        const igual = prev && prev.casillas === fila.casillas && prev.nombre === fila.nombre && prev.base === fila.base && JSON.stringify(prev.claves) === JSON.stringify(fila.claves);
+        fila.confirmada = !!(igual && prev.confirmada);
+        return fila;
+      });
+    }
+    const confirmar = !!b.confirmar;
+    if (confirmar) casillas = casillas.map(d => Object.assign({}, d, { confirmada: true }));
+    const frases = { es: {}, en: {} };
+    for (const idi of ['es', 'en']) for (const [k] of LECTOR_FRASES_NOMBRES) {
+      const v = tx(b.frases && b.frases[idi] && b.frases[idi][k], 300);
+      frases[idi][k] = v || ant.frases[idi][k];
+      if (!/\{ejercicio\}/.test(frases[idi][k]) || (k !== 'cero' && !/\{(resultado|ingresos)\}/.test(frases[idi][k]))) return res.status(400).json({ error: 'A cada frase le falta el año ({ejercicio}) o la cifra: «' + frases[idi][k] + '»' });
+    }
+    const todas = casillas.every(d => d.confirmada);
+    const c = { casillas, frases, reparto_confirmado: todas, confirmado_por: confirmar ? req.asesor.nombre || null : todas ? ant.confirmado_por : null, confirmado_en: confirmar ? new Date().toISOString() : todas ? ant.confirmado_en : null };
+    await pool.execute("INSERT INTO ajustes (clave, valor) VALUES ('lector_final', ?) ON DUPLICATE KEY UPDATE valor = VALUES(valor)", [JSON.stringify(c)]);
+    lectorInvalidar();
+    res.json(Object.assign({ ok: true }, c, { vista: { es: frasesLector(LECTOR_EJEMPLO, 'es', c), en: frasesLector(LECTOR_EJEMPLO, 'en', c) } }));
+  } catch (e) { console.error('Final del servicio (guardar):', e.message); res.status(500).json({ error: 'No se pudo guardar' }); }
+});
+
+// ---------------- La página pública y sus archivos
+const LECTOR_ARCHIVOS = {
+  'lector_cointracking.js': () => require('path').join(LECTOR_DIR, 'lector_cointracking.js'), 'buscador_cointracking.js': () => require('path').join(LECTOR_DIR, 'buscador_cointracking.js'),
+  'ejemplo.js': () => require('path').join(LECTOR_DIR, 'ejemplo.js'), 'lector_app.js': () => require('path').join(LECTOR_DIR, 'lector_app.js'), 'lector.css': () => require('path').join(LECTOR_DIR, 'lector.css'),
+  'pdf.min.js': () => require.resolve('pdfjs-dist/build/pdf.min.js'), 'pdf.worker.min.js': () => require.resolve('pdfjs-dist/build/pdf.worker.min.js'),
+};
+app.get('/lector/fuentes/:f', (req, res, next) => {
+  if (!/^ibm-plex-(sans|serif)-latin-\d{3}-normal\.woff2$/.test(req.params.f)) return next();
+  res.set({ 'Cache-Control': 'public, max-age=2592000', 'Access-Control-Allow-Origin': '*' });
+  res.sendFile(require('path').join(LECTOR_DIR, 'fuentes', req.params.f), err => { if (err && !res.headersSent) next(); });
+});
+function lectorUrls() {
+  const v = '?v=' + LECTOR_V;
+  return { pdfjs: '/lector/pdf.min.js' + v, pdfjs_worker: '/lector/pdf.worker.min.js' + v, ejemplo: '/lector/ejemplo.js' + v };
+}
+const lectorConfigScript = c => '<script>window.LECTOR_CONFIG=' + JSON.stringify(c).replace(/</g, '\\u003c') + ';</script>';
+function lectorCasillasPublicas(fin) { return fin.casillas.map(d => ({ id: d.id, casillas: d.casillas, nombre: d.nombre, base: d.base, claves: d.claves, confirmada: d.confirmada !== false })); }
+function lectorCabeza({ titulo, descripcion, canonico, editar, extra }) {
+  const base = artUrlBase();
+  return '<!DOCTYPE html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
+    '<title>' + ESC_HTML(titulo) + '</title>' + (descripcion ? '<meta name="description" content="' + ESC_HTML(descripcion) + '">' : '') +
+    (canonico && !editar ? '<link rel="canonical" href="' + ESC_HTML(base + canonico) + '"><meta property="og:type" content="website"><meta property="og:title" content="' + ESC_HTML(titulo) + '"><meta property="og:description" content="' + ESC_HTML(descripcion) + '"><meta property="og:url" content="' + ESC_HTML(base + canonico) + '"><meta property="og:locale" content="es_ES">' : '<meta name="robots" content="noindex">') +
+    '<link rel="icon" href="/favicon.ico" sizes="32x32"><link rel="icon" href="/marca/favicon.svg" type="image/svg+xml">' +
+    '<script>try{var t=localStorage.getItem("acros_tema");if(t==="oscuro"||t==="claro")document.documentElement.dataset.tema=t}catch(e){}</script>' +
+    '<link rel="preload" href="/lector/fuentes/ibm-plex-serif-latin-600-normal.woff2" as="font" type="font/woff2" crossorigin>' +
+    '<link rel="stylesheet" href="/lector/lector.css?v=' + LECTOR_V + '">' + (extra || '') + '</head>';
+}
+async function htmlLector(q) {
+  const editar = q && q.editar === '1', D = twDe({ editar }), T = (k, d) => twTexto(D, k, d), el = (et, at, k, d) => twEl(D, et, at, k, d);
+  const [web, fin, huellas] = await Promise.all([lectorWeb(), lectorFinal(), lectorHuellas()]);
+  const guia = await lectorGuiaUrl(web.guia), base = artUrlBase(), I = LECTOR_PIEZAS.ico, dos = web.hacia_simulacros;
+  const pasos = [['1', 'Sube tu informe fiscal cripto', '¿Qué informe subo?', 'Necesitas el informe fiscal realizado por tu asesor a través de CoinTracking. Pide a tu asesor que te lo envíe si no lo tienes. Si solo tienes los informes fiscales que te han dado los exchanges, necesitas juntarlos con la metodología FIFO.'],
+    ['2', 'Lo leemos aquí mismo, en unos segundos', '¿Qué no hace?', 'No corrige tu informe y no calcula impuestos. El Lector de Informes te da la información que hay en el informe: si está mal hecho, las cifras estarán igual de mal. Si algo no te cuadra, pide a un asesor de Acros que lo revise.'],
+    ['3', 'Ves qué cifra va en cada casilla de la renta', '¿Qué cifras me da?', 'Las cifras ordenadas por casilla: una fila por moneda con su valor de adquisición y de transmisión. También lo que ganaste o perdiste en total (ventas, permutas entre criptomonedas, comisiones pagadas en cripto y futuros) y, aparte, lo que ingresaste por staking, intereses, airdrops y otras recompensas, que no son ganancias por vender.']];
+  const cab = '<div class="lc-cab-in"><a class="lc-logo" href="/inicio" aria-label="Acros, ir al inicio">' + LECTOR_PIEZAS.logo + '<b>ACROS</b></a>' +
+    '<nav class="lc-donde' + (dos ? '' : ' sola') + '" aria-label="Herramientas de Acros"><span aria-current="page">Lector de Informes</span>' + (dos ? '<a href="/simulador">SimulAcros</a>' : '') + '</nav>' +
+    '<a class="lc-asesor" href="/empieza-aqui">' + String(I.persona || '').replace('lc-ico', '') + el('span', '', 'lector.asesor', 'Hablar con un asesor') + '</a></div>';
+  const entrada = '<div class="lc-dos"><div class="t">' + el('span', 'class="lc-eti"', 'lector.eti', 'Lector de Informes, la herramienta gratuita de Acros para declarar criptomonedas') +
+      el('h1', 'class="lc-h1"', 'lector.h1', '¿Cómo pongo <span class="nw">mis criptomonedas</span> en la renta?') +
+      el('p', 'class="lc-txt"', 'lector.txt', 'Sube el PDF de tu informe fiscal y te decimos qué poner en cada casilla de la renta, moneda a moneda.') + '</div>' +
+    '<ul class="a lc-garantias"><li><span class="circ">' + (I.candado || '') + '</span>' + el('strong', '', 'lector.g1', 'Tu informe no sale de tu dispositivo') + '</li>' +
+      '<li><span class="circ">' + (I.barras || '') + '</span>' + el('strong', '', 'lector.g2', 'Las cifras, tal como están impresas') + '</li>' +
+      '<li><span class="circ">' + (I.persona || '') + '</span>' + el('strong', '', 'lector.g3', 'Un equipo a tu disposición') + '</li></ul><div class="b">' +
+    '<section class="lc-subir" id="soltar"><span class="circ">' + (I.subir || '') + '</span>' +
+      '<div class="lc-col" style="gap:6px">' + el('span', 'style="font-size:20px;font-weight:600;color:var(--titular)"', 'lector.subir_t', 'Arrastra aquí tu informe') + el('span', '', 'lector.subir_p', 'El PDF «Informe fiscal» o «Tax report» que te han enviado.') + '</div>' +
+      '<div class="lc-elige"><button type="button" class="lc-btn ancho" data-accion="elegir">' + el('span', '', 'lector.elegir', 'Elegir archivo') + '</button>' +
+        '<span class="lc-progreso" id="progreso" aria-live="polite"></span>' +
+        '<span class="lc-nota">o <button type="button" class="lc-enlace" id="b-ejemplo" data-accion="ejemplo">' + el('span', '', 'lector.ejemplo', 'prueba con un informe de ejemplo') + '</button></span></div></section>' +
+    '<div class="lc-cliente"><div>' + el('strong', '', 'lector.cliente_t', '¿Ya eres cliente de Acros?') + el('span', '', 'lector.cliente_p', 'Accede a todos tus informes.') + '</div><a class="lc-btn area" href="/area">' + el('span', '', 'lector.cliente_b', 'Entrar en tu Área') + '</a></div>' +
+    '</div></div>' +
+    '<section class="lc-metodo" id="como">' + el('h2', 'class="lc-h2"', 'lector.como', 'Cómo funciona') + '<ol class="lc-etapas" role="list">' +
+      pasos.map(([n, t, q, a]) => '<li><h3 class="lc-etapa">' + el('span', '', 'lector.paso' + n, t) + '</h3><div class="det"><p>' + el('strong', '', 'lector.p' + n + '_q', q) + ' ' + el('span', '', 'lector.p' + n + '_a', a) + '</p></div></li>').join('') +
+    '</ol>' + el('p', 'class="lc-pie"', 'lector.pie', 'Lectura automática de tu informe. No es asesoramiento fiscal: antes de presentar tu declaración, revísala con un asesor.') + '</section>';
+  const titulo = '¿Cómo pongo mis criptomonedas en la renta? Lector de Informes gratis | Acros';
+  const descripcion = 'Lector de Informes de Acros, gratis: sube el PDF de tu informe fiscal de CoinTracking y mira qué poner en cada casilla de la renta, moneda a moneda. El informe se lee en tu dispositivo y no se sube a ningún sitio.';
+  const faq = pasos.map(([n, , q, a]) => ({ '@type': 'Question', name: twPlano(T('lector.p' + n + '_q', q)), acceptedAnswer: { '@type': 'Answer', text: twPlano(T('lector.p' + n + '_a', a)) } }));
+  const jsonld = { '@context': 'https://schema.org', '@graph': [
+    { '@type': 'Organization', '@id': base + '/#organizacion', name: 'Acros', url: base + '/', logo: base + '/marca/apple-touch-icon.png', description: ACROS_ORG_DESC, areaServed: { '@type': 'Country', name: 'España' } },
+    { '@type': 'WebApplication', '@id': base + '/lector#app', name: 'Lector de Informes', url: base + '/lector', applicationCategory: 'FinanceApplication', operatingSystem: 'Web', inLanguage: 'es-ES', isAccessibleForFree: true,
+      description: twPlano(T('lector.txt', 'Sube el PDF de tu informe fiscal y te decimos qué poner en cada casilla de la renta, moneda a moneda.')) + ' ' + twPlano(T('lector.p3_a', pasos[2][3])),
+      offers: { '@type': 'Offer', price: '0', priceCurrency: 'EUR' }, provider: { '@id': base + '/#organizacion' } },
+    { '@type': 'FAQPage', '@id': base + '/lector#como', mainEntity: faq }] };
+  const cfg = Object.assign({ modo: 'web', editar, secciones: web.secciones, hacia_simulacros: !!web.hacia_simulacros, simulacros_url: '/simulador', guia, aviso: web.aviso, huellas,
+    casillas: lectorCasillasPublicas(fin), telefono: telAcros().mostrar }, lectorUrls());
+  return lectorCabeza({ titulo, descripcion, canonico: '/lector', editar, extra: (editar ? '' : '<script type="application/ld+json">' + JSON.stringify(jsonld).replace(/</g, '\\u003c') + '</script>') + lectorConfigScript(cfg) }) +
+    '<body><header id="cab" data-ssr="1">' + cab + '</header><main class="lc-main" id="vista" data-ssr="1">' + entrada + '</main>' +
+    '<input type="file" id="archivo" class="lc-oculto" accept="application/pdf,.pdf" multiple tabindex="-1" aria-hidden="true">' +
+    '<noscript><p style="max-width:700px;margin:40px auto;padding:0 16px">El lector necesita JavaScript. Si prefieres, llámanos al ' + telAcros().mostrar + ' y un asesor de Acros revisa tu informe contigo.</p></noscript>' +
+    '<script src="/lector/lector_cointracking.js?v=' + LECTOR_V + '"></script><script src="/lector/buscador_cointracking.js?v=' + LECTOR_V + '"></script><script src="/lector/lector_app.js?v=' + LECTOR_V + '"></script>' +
+    (editar ? '<script src="/acros_config.js"></script><script src="/acros_web.js?v=20261208"></script>' : '') +   // en «Editar la web», el editor
+    '</body></html>';
+}
+async function htmlLectorRenta() {
+  const fin = await lectorFinal();
+  const cfg = Object.assign({ modo: 'renta', paneles: TW_PANELES().map(u => { try { return new URL(u).origin; } catch (e) { return u; } }), secciones: { renta: true }, casillas: lectorCasillasPublicas(fin),
+    pruebas: process.env.ACROS_PRUEBAS === '1' }, lectorUrls());   // «pruebas»: solo en las baterías (en Railway no existe ACROS_PRUEBAS)
+  return lectorCabeza({ titulo: 'Para la renta | Acros', editar: true, extra: lectorConfigScript(cfg) }) +
+    '<body><header id="cab"></header><main class="lc-main" id="vista"></main>' +
+    '<script src="/lector/lector_cointracking.js?v=' + LECTOR_V + '"></script><script src="/lector/buscador_cointracking.js?v=' + LECTOR_V + '"></script><script src="/lector/lector_app.js?v=' + LECTOR_V + '"></script></body></html>';
+}
+app.get('/lector/renta', async (req, res) => {   // «Para la renta», dentro de un marco del panel
+  try {
+    await asegurarLector();
+    res.removeHeader('X-Frame-Options');
+    res.set({ 'Content-Security-Policy': "frame-ancestors " + TW_PANELES().join(' '), 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow' });
+    res.status(200).type('html').send(await htmlLectorRenta());
+  } catch (e) { console.error('Lector (renta):', e); res.status(500).send('Error'); }
+});
+app.get('/lector/:archivo', (req, res, next) => {
+  const r = LECTOR_ARCHIVOS[req.params.archivo]; if (!r) return next();
+  let ruta; try { ruta = r(); } catch (e) { return next(); }
+  res.set({ 'Cache-Control': 'public, max-age=604800', 'Content-Type': /\.css$/.test(req.params.archivo) ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8' });
+  res.sendFile(ruta, err => { if (err && !res.headersSent) next(); });
+});
+app.get(['/lector', '/lector/'], async (req, res, next) => {
+  try {
+    await asegurarLector();
+    const web = await lectorWeb(), editar = req.query && req.query.editar === '1';
+    if (!web.activo && !editar) return next();   // apagado: la página no existe (la 404 de la web)
+    enviarHtml(res, await htmlLector(req.query || {}));
+  } catch (e) { console.error('Lector de Informes:', e); res.status(500).send('Error'); }
+});
+// ¿Está encendido? Para SimulAcros (su entrada al lector) y el resumen para las IA
+app.get('/api/web/lector', async (req, res) => {
+  try { const w = await lectorWeb(); res.set('Cache-Control', 'public, max-age=60'); res.json({ activo: !!w.activo, desde_simulacros: !!(w.activo && w.desde_simulacros), url: '/lector' }); }
+  catch (e) { res.json({ activo: false, desde_simulacros: false, url: '/lector' }); }
+});
+
+
+// ================================================================
+// BOLETÍN «Lo nuevo, en tu correo» (08/12/2026, Bernardo; muestra aprobada a las 18:39 sin la casilla del formulario)
+// Un correo al mes con lo nuevo del blog. Lo reciben:
+//   - quien se suscribe en la portada del blog (doble confirmación: el correo «Confirma tu correo» y un botón en la página);
+//   - quien dejó su correo en SimulAcros con «novedades» (se suman solos; si se da de baja allí, aquí también);
+//   - los clientes que lo activan en su Área (Ajustes → Notificaciones), con un correo de bienvenida.
+// Contar si lo abren y qué enlaces tocan (píxel y enlaces con su señal) solo con permiso, y ese permiso se pide en el correo
+// del alta (o en el de bienvenida) como segunda opción junto a «Confirmar». Se da con un botón en la página, nunca con solo
+// abrir un enlace: los antivirus del correo abren los enlaces solos y eso no es un permiso. Sin permiso, nada personal: los
+// enlaces cuentan las visitas al blog de cada envío, sin saber de quién.
+// Sale APAGADO (ajustes 'boletin'): el abogado tiene que ver los textos antes del primer envío. Se enciende en el panel
+// (Blog → «Boletín», solo jefe). Rutas públicas bajo /blog/boletin/… (el Worker de Cloudflare ya sirve /blog*).
+// ================================================================
+const BOL_VERSION_TEXTO = '2026-12-08';   // versión de los textos del permiso (se guarda con cada permiso)
+const BOL_GIF = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+const BOL_MESES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+const BOL_ORIGEN = { blog: 'te suscribiste en el blog de Acros', simulacros: 'dejaste tu correo en SimulAcros', cliente: 'lo activaste en tu área de Acros' };
+const bolToken = () => crypto.randomBytes(24).toString('hex');
+const bolTokOk = t => /^[a-f0-9]{48}$/.test(String(t || ''));
+const bolCorreoOk = c => typeof c === 'string' && c.length <= 190 && /^[^\s@<>"'(),;:]{1,64}@[^\s@<>"'(),;:]{1,180}\.[a-z]{2,24}$/i.test(c);
+const bolBase = () => artUrlBase();
+const bolMes = (d = new Date()) => { const p = new Intl.DateTimeFormat('es-ES', { timeZone: 'Europe/Madrid', month: 'numeric', year: 'numeric' }).formatToParts(d); const m = Number(p.find(x => x.type === 'month').value), a = p.find(x => x.type === 'year').value; return BOL_MESES[m - 1] + ' de ' + a; };
+const bolAsuntoDef = () => 'Lo nuevo de Acros, ' + bolMes();
+const bolLimpio = (v, max) => typeof v === 'string' ? v.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim().slice(0, max) : '';
+
+let bolListo = null;
+function asegurarBoletin() {
+  if (!bolListo) bolListo = (async () => {
+    await pool.query(`CREATE TABLE IF NOT EXISTS boletin_suscriptores (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      correo VARCHAR(190) NOT NULL,
+      origen VARCHAR(20) NOT NULL DEFAULT 'blog',
+      cliente_id INT NULL,
+      simulacros_id INT NULL,
+      estado VARCHAR(12) NOT NULL DEFAULT 'pendiente',
+      token CHAR(48) NOT NULL,
+      contar TINYINT(1) NOT NULL DEFAULT 0,
+      contar_en DATETIME NULL,
+      texto_version VARCHAR(20) NULL,
+      creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      confirmado_en DATETIME NULL,
+      aviso_en DATETIME NULL,
+      baja_en DATETIME NULL,
+      baja_envio_id INT NULL,
+      UNIQUE KEY uq_bol_correo (correo),
+      UNIQUE KEY uq_bol_token (token),
+      KEY k_bol_estado (estado)
+    ) CHARACTER SET utf8mb4`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS boletin_envios (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      asunto VARCHAR(200) NOT NULL,
+      entradilla TEXT NULL,
+      items MEDIUMTEXT NOT NULL,
+      estado VARCHAR(12) NOT NULL DEFAULT 'enviando',
+      enviado_por INT NULL,
+      enviado_por_nombre VARCHAR(120) NULL,
+      creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      terminado_en DATETIME NULL,
+      n_total INT NOT NULL DEFAULT 0,
+      n_enviados INT NOT NULL DEFAULT 0,
+      n_fallos INT NOT NULL DEFAULT 0
+    ) CHARACTER SET utf8mb4`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS boletin_entregas (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      envio_id INT NOT NULL,
+      suscriptor_id INT NULL,
+      contaba TINYINT(1) NOT NULL DEFAULT 0,
+      token CHAR(48) NULL,
+      enviado TINYINT(1) NOT NULL DEFAULT 0,
+      error VARCHAR(200) NULL,
+      abierto_en DATETIME NULL,
+      clic_en DATETIME NULL,
+      UNIQUE KEY uq_bol_ent (envio_id, suscriptor_id),
+      UNIQUE KEY uq_bol_ent_tok (token),
+      KEY k_bol_ent_envio (envio_id)
+    ) CHARACTER SET utf8mb4`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS boletin_clics (
+      envio_id INT NOT NULL,
+      enlace INT NOT NULL,
+      n INT NOT NULL DEFAULT 0,
+      PRIMARY KEY (envio_id, enlace)
+    ) CHARACTER SET utf8mb4`);
+  })().catch(e => { bolListo = null; throw e; });
+  return bolListo;
+}
+
+// ---- Ajustes: encendido o apagado (sale apagado), y el borrador del mes
+let bolCache = { t: 0, v: null };
+async function boletinAjustes() {
+  if (bolCache.v && Date.now() - bolCache.t < 10000) return bolCache.v;
+  let v = { activo: false };
+  try { const [f] = await pool.execute("SELECT valor FROM ajustes WHERE clave = 'boletin'"); if (f.length) v = Object.assign(v, JSON.parse(f[0].valor)); } catch (e) {}
+  bolCache = { t: Date.now(), v }; return v;
+}
+const boletinActivo = async () => !!(await boletinAjustes()).activo;
+async function bolBorrador() {
+  try { const [f] = await pool.execute("SELECT valor FROM ajustes WHERE clave = 'boletin_borrador'"); if (f.length) return Object.assign({ asunto: '', entradilla: '', quitados: [] }, JSON.parse(f[0].valor)); } catch (e) {}
+  return { asunto: '', entradilla: '', quitados: [] };
+}
+
+// ---- SimulAcros: quien dejó su correo con «novedades» lo recibe; si se da de baja allí (o quita las novedades), aquí también
+async function boletinSincronizar() {
+  await asegurarBoletin();
+  try {
+    const [c] = await pool.query(`SELECT s.id, LOWER(TRIM(s.correo)) correo, s.creado_en FROM simulacros_contactos s
+      LEFT JOIN boletin_suscriptores b ON b.correo = LOWER(TRIM(s.correo)) WHERE s.novedades = 1 AND s.baja_en IS NULL AND b.id IS NULL LIMIT 2000`);
+    for (const x of c) if (bolCorreoOk(x.correo)) await pool.execute("INSERT IGNORE INTO boletin_suscriptores (correo, origen, simulacros_id, estado, token, confirmado_en) VALUES (?, 'simulacros', ?, 'activo', ?, ?)", [x.correo, x.id, bolToken(), x.creado_en]);
+    await pool.query(`UPDATE boletin_suscriptores b JOIN simulacros_contactos s ON s.id = b.simulacros_id
+      SET b.estado = 'baja', b.baja_en = COALESCE(s.baja_en, NOW()), b.contar = 0 WHERE b.origen = 'simulacros' AND b.estado = 'activo' AND (s.novedades = 0 OR s.baja_en IS NOT NULL)`);
+  } catch (e) { if (e.code !== 'ER_NO_SUCH_TABLE') console.error('Boletín (SimulAcros):', e.message); }
+  // lo que nadie confirmó en 30 días se borra (no se guarda un correo que no ha dicho que sí)
+  await pool.query("DELETE FROM boletin_suscriptores WHERE estado = 'pendiente' AND creado_en < NOW() - INTERVAL 30 DAY").catch(() => {});
+}
+
+// ---- Altas, permisos y bajas
+async function bolPorToken(t) { if (!bolTokOk(t)) return null; await asegurarBoletin(); const [f] = await pool.execute('SELECT * FROM boletin_suscriptores WHERE token = ?', [t]); return f[0] || null; }
+async function bolPorCorreo(c) { await asegurarBoletin(); const [f] = await pool.execute('SELECT * FROM boletin_suscriptores WHERE correo = ?', [c]); return f[0] || null; }
+async function bolDarDeBaja(s, envioId) {
+  await pool.execute("UPDATE boletin_suscriptores SET estado = 'baja', baja_en = NOW(), contar = 0, contar_en = NULL, baja_envio_id = ? WHERE id = ?", [envioId || null, s.id]);
+  // lo que se contó de esta persona deja de estar a su nombre (las cifras de cada envío se quedan)
+  await pool.execute('UPDATE boletin_entregas SET suscriptor_id = NULL, token = NULL WHERE suscriptor_id = ?', [s.id]);
+  if (s.origen === 'simulacros' && s.simulacros_id) await pool.execute('UPDATE simulacros_contactos SET novedades = 0 WHERE id = ?', [s.simulacros_id]).catch(() => {});
+  anotarRegistro({ actor_tipo: 'sistema', actor_nombre: 'Sistema', tipo: 'sistema', accion: 'Boletín: baja', detalle: { origen: s.origen } });
+}
+async function bolPonerContar(s, si) {
+  await pool.execute('UPDATE boletin_suscriptores SET contar = ?, contar_en = ?, texto_version = ? WHERE id = ?', [si ? 1 : 0, si ? new Date() : null, si ? BOL_VERSION_TEXTO : s.texto_version, s.id]);
+  if (!si) await pool.execute('UPDATE boletin_entregas SET token = NULL WHERE suscriptor_id = ?', [s.id]);   // sin permiso, sus enlaces dejan de contar
+}
+function bolCorreoConfirmar(s) {
+  const url = bolBase() + '/blog/boletin/confirmar?t=' + s.token;
+  return plantillaCorreo({ cli: ['boletin_confirmar', {}], titulo: 'Confirma tu correo',
+    parrafos: ['Hola:', 'Para recibir el boletín de Acros, un correo al mes con lo nuevo del blog, confirma que este correo es tuyo.'],
+    boton: { texto: 'Confirmar', url },
+    nota: 'Si además quieres contribuir a las estadísticas de Acros, contaremos si abres los boletines y qué enlaces tocas, para saber qué interesa más. Es opcional: <a href="' + ESC_HTML(url + '&contar=1') + '" style="color:#B9541B; font-weight:bold;">Confirmar y contribuir a las estadísticas de Acros</a>.<br><br>Si no lo has pedido tú, no hagas nada: no te llegará ninguno.' });
+}
+function bolCorreoBienvenida(s, nombre) {
+  return plantillaCorreo({ cli: ['boletin_bienvenida', { nombre }], titulo: 'Ya recibirás el boletín de Acros',
+    parrafos: [nombre ? 'Hola, ' + ESC_HTML(nombre) + ':' : 'Hola:', 'Desde ahora te llegará el boletín de Acros: un correo al mes con lo nuevo del blog. Puedes dejar de recibirlo cuando quieras, desde tu área o con el enlace de cada correo.'],
+    boton: { texto: 'Ver el blog', url: bolBase() + '/blog' },
+    nota: '¿Quieres contribuir a las estadísticas de Acros? Contaremos si abres los boletines y qué enlaces tocas, para saber qué interesa más. Es opcional: <a href="' + ESC_HTML(bolBase() + '/blog/boletin/confirmar?t=' + s.token + '&contar=1') + '" style="color:#B9541B; font-weight:bold;">Contribuir a las estadísticas de Acros</a>.' });
+}
+async function bolMandar(s, correo) {
+  const c = correo === 'bienvenida' ? bolCorreoBienvenida(s, s.nombre) : bolCorreoConfirmar(s);
+  await enviarCorreo(s.correo, c.asunto || (correo === 'bienvenida' ? 'Ya recibirás el boletín de Acros' : 'Confirma tu correo para recibir el boletín de Acros'), c.html, c.texto);
+  await pool.execute('UPDATE boletin_suscriptores SET aviso_en = NOW() WHERE id = ?', [s.id]);
+}
+// Alta desde el blog: siempre la misma respuesta (no se dice si ese correo ya estaba)
+async function bolSuscribir(correo) {
+  let s = await bolPorCorreo(correo);
+  if (s && s.estado === 'activo') return;
+  if (s && s.estado === 'pendiente') { if (s.aviso_en && Date.now() - new Date(s.aviso_en) < 10 * 60e3) return; }
+  else if (s) { await pool.execute("UPDATE boletin_suscriptores SET estado = 'pendiente', origen = 'blog', simulacros_id = NULL, token = ?, creado_en = NOW(), confirmado_en = NULL, baja_en = NULL, baja_envio_id = NULL, contar = 0, contar_en = NULL WHERE id = ?", [bolToken(), s.id]); s = await bolPorCorreo(correo); }
+  else { await pool.execute("INSERT INTO boletin_suscriptores (correo, origen, estado, token) VALUES (?, 'blog', 'pendiente', ?)", [correo, bolToken()]); s = await bolPorCorreo(correo); }
+  await bolMandar(s, 'confirmar');
+}
+const BOL_FRENO_GLOBAL = 120;   // altas por hora en total (para no quemar el dominio si alguien abusa del formulario)
+// (el correo, aquí, todavía no está leído: el mismo correo no recibe más de un aviso cada 10 minutos, lo frena bolSuscribir)
+REGLAS_FRENO.push([/^\/blog\/boletin\/suscribir$/, req => [['boletin-ip:' + (String(req.get('x-acros-ip') || '').trim() || ipFreno(req)), 6, 60 * 60e3], ['boletin-total', BOL_FRENO_GLOBAL, 60 * 60e3]],
+  'Has enviado varias suscripciones seguidas. Espera unos minutos y vuelve a intentarlo.']);
+
+// ---- Las páginas (con la cara del blog; nadie las indexa)
+const BOLETIN_CSS = '.bol{max-width:680px;margin:0 auto;padding:48px 0 56px;min-height:calc(100vh - 230px);display:flex;flex-direction:column;justify-content:center}.bol h1{margin:0 0 14px}.bol p{font-size:17px;line-height:1.6;margin:0 0 16px}.bol .bol-peq{font-size:14.5px;color:var(--suave)}' +
+  '.bol form{display:flex;flex-wrap:wrap;gap:10px;margin:22px 0 14px}.bol-btn{display:inline-flex;align-items:center;justify-content:center;min-height:46px;padding:0 20px;border-radius:8px;border:1.5px solid #BD561B;background:#BD561B;color:#fff;font:inherit;font-size:16px;font-weight:700;cursor:pointer;text-decoration:none}' +
+  '.bol-btn.sec{background:transparent;color:var(--tinta);border-color:var(--linea)}.bol-btn:focus-visible{outline:2px solid var(--acento);outline-offset:2px}.bol a{color:var(--acento)}.bol .bol-enlaces{display:flex;flex-wrap:wrap;gap:8px 24px;margin-top:26px;font-size:15px}' +
+  // la caja de la portada del blog («Lo nuevo, en tu correo»)
+  '.bp-news{margin:44px 0 10px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px 40px;align-items:center;padding:26px 28px;border:1px solid var(--linea);border-radius:8px;scroll-margin-top:90px}' +
+  '.bp-news h2{margin:0;font-size:22px;color:var(--titular)}.bp-news p{margin:6px 0 0;font-size:15.5px;line-height:1.5}.bp-news form{display:flex;gap:8px;flex-wrap:wrap;margin:0}' +
+  '.bp-news input[type=email]{flex:1 1 220px;min-width:0;height:46px;border:1px solid var(--linea);border-radius:8px;padding:0 14px;font:inherit;font-size:16px;background:var(--fondo);color:var(--tinta)}' +
+  '.bp-news button{height:46px;padding:0 20px;border-radius:8px;border:0;background:#BD561B;color:#fff;font:inherit;font-weight:700;font-size:16px;cursor:pointer}.bp-news button:disabled{opacity:.6;cursor:default}' +
+  '.bp-news .bp-news-pie{grid-column:1/-1;color:var(--suave);font-size:13px;line-height:1.5}.bp-news .bp-news-pie a{color:inherit}.bp-news .ok{font-size:15.5px;line-height:1.5;margin:0}.bp-news .ok b{color:var(--titular)}' +
+  '.bp-news .err{grid-column:1/-1;color:#B3412A;font-size:14px;margin:0}.bp-news .err:empty{display:none}.bp-news .hp{position:absolute;left:-5000px;width:1px;height:1px;overflow:hidden}' +
+  'html[data-tema="oscuro"] .bp-news .err{color:#F0A28F}@media (max-width:700px){.bp-news{grid-template-columns:1fr;padding:22px 18px}}';
+function bolPagina(titulo, cuerpo) { return marco({ titulo: titulo + ' | Acros', descripcion: '', canonico: '/blog', cuerpo: '<section class="bol">' + cuerpo + '</section>', actual: '', previa: true }); }
+function bolEnviar(res, html, estado = 200) { res.status(estado).set({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex' }).send(html); }
+const bolEnlaces = (...e) => '<p class="bol-enlaces">' + e.filter(Boolean).join('') + '</p>';
+const BOL_IR_BLOG = '<a href="/blog">Ir al blog</a>';
+function bolPagCaducado() { return bolPagina('Enlace no válido', '<h1 class="ar-h1">Este enlace ya no vale</h1><p>Puede que ya lo hayas usado o que sea de un correo antiguo. Si quieres recibir el boletín, suscríbete de nuevo en el blog.</p>' + bolEnlaces('<a href="/blog#boletin">Suscribirme</a>', BOL_IR_BLOG)); }
+const bolPagPrueba = () => bolPagina('Correo de prueba', '<h1 class="ar-h1">Es un correo de prueba</h1><p>En el boletín de verdad, este enlace lleva a la página de cada suscriptor.</p>' + bolEnlaces(BOL_IR_BLOG));
+function bolPagSuscrito(s, aviso, resaltarContar) {
+  const correo = '<b>' + ESC_HTML(s.correo) + '</b>';
+  const contar = s.contar
+    ? '<p class="bol-peq">Contribuyes a las estadísticas de Acros: contamos si abres los boletines y qué enlaces tocas. Puedes dejarlo cuando quieras.</p><form method="post" action="/blog/boletin/contar"><input type="hidden" name="t" value="' + s.token + '"><input type="hidden" name="contar" value="0"><button class="bol-btn sec" type="submit">Dejar de contribuir a las estadísticas</button></form>'
+    : '<p class="bol-peq">Si quieres, puedes contribuir a las estadísticas de Acros: contaremos si abres los boletines y qué enlaces tocas, para saber qué interesa más. Es opcional.</p><form method="post" action="/blog/boletin/contar"><input type="hidden" name="t" value="' + s.token + '"><input type="hidden" name="contar" value="1"><button class="bol-btn' + (resaltarContar ? '' : ' sec') + '" type="submit"' + '' + '>Contribuir a las estadísticas de Acros</button></form>';
+  return bolPagina('Tu suscripción', '<h1 class="ar-h1">' + (aviso || 'Ya estás suscrito') + '</h1><p>Recibirás el boletín de Acros en ' + correo + ' una vez al mes, con lo nuevo del blog.</p>' + contar +
+    bolEnlaces(BOL_IR_BLOG, '<a href="/blog/boletin/baja?t=' + s.token + '">Darme de baja</a>'));
+}
+function bolPagConfirmar(s, conContar) {
+  const boton = (v, t, prim) => '<button class="bol-btn' + (prim ? '' : ' sec') + '" type="submit" name="contar" value="' + v + '">' + t + '</button>';
+  return bolPagina('Confirma tu suscripción', '<h1 class="ar-h1">Confirma tu suscripción</h1><p>Recibirás el boletín de Acros en <b>' + ESC_HTML(s.correo) + '</b>: un correo al mes con lo nuevo del blog.</p>' +
+    '<form method="post" action="/blog/boletin/confirmar"><input type="hidden" name="t" value="' + s.token + '">' + boton('0', 'Confirmar', !conContar) + boton('1', 'Confirmar y contribuir a las estadísticas de Acros', conContar) + '</form>' +
+    '<p class="bol-peq">Contribuir a las estadísticas de Acros es opcional: contaremos si abres los boletines y qué enlaces tocas, para saber qué interesa más. Puedes dejarlo cuando quieras con el enlace de cada correo. <a href="/legal#privacidad">Cómo tratamos tus datos</a></p>');
+}
+const bolForm = express.urlencoded({ extended: false, limit: '4kb' });
+const bolQuiereJson = req => /application\/json/.test(req.get('accept') || '');
+
+app.post('/blog/boletin/suscribir', bolForm, async (req, res) => {
+  const b = req.body || {}, correo = String(b.correo || '').trim().toLowerCase();
+  const responder = (estado, j, pag) => bolQuiereJson(req) ? res.status(estado).json(j) : bolEnviar(res, pag, estado);
+  try {
+    if (!(await boletinActivo())) return responder(404, { error: 'El boletín no está disponible' }, bolPagina('Boletín', '<h1 class="ar-h1">El boletín no está disponible</h1>' + bolEnlaces(BOL_IR_BLOG)));
+    if (esSpam(b)) return responder(200, { ok: true, correo }, bolPagina('Boletín', '<h1 class="ar-h1">Mira tu correo</h1>'));
+    if (!bolCorreoOk(correo)) return responder(400, { error: 'Escribe un correo válido' }, bolPagina('Boletín', '<h1 class="ar-h1">Ese correo no parece válido</h1>' + bolEnlaces('<a href="/blog#boletin">Volver a intentarlo</a>')));
+    await bolSuscribir(correo);
+    responder(200, { ok: true, correo }, bolPagina('Mira tu correo', '<h1 class="ar-h1">Mira tu correo</h1><p>Te hemos mandado un correo a <b>' + ESC_HTML(correo) + '</b>. Confírmalo y empezarás a recibir el boletín.</p>' + bolEnlaces(BOL_IR_BLOG)));
+  } catch (e) { console.error('Boletín (alta):', e.message); responder(500, { error: 'No hemos podido apuntarte ahora mismo. Inténtalo en un rato.' }, bolPagina('Boletín', '<h1 class="ar-h1">No hemos podido apuntarte ahora mismo</h1><p>Inténtalo en un rato.</p>' + bolEnlaces(BOL_IR_BLOG))); }
+});
+app.get('/blog/boletin/confirmar', async (req, res) => {
+  try {
+    if (req.query.t === 'prueba') return bolEnviar(res, bolPagPrueba());
+    const s = await bolPorToken(req.query.t);
+    if (!s || s.estado === 'baja') return bolEnviar(res, bolPagCaducado(), 404);
+    const conContar = req.query.contar === '1';
+    bolEnviar(res, s.estado === 'pendiente' ? bolPagConfirmar(s, conContar) : bolPagSuscrito(s, null, conContar));
+  } catch (e) { console.error('Boletín (confirmar):', e.message); bolEnviar(res, bolPagCaducado(), 500); }
+});
+app.post('/blog/boletin/confirmar', bolForm, async (req, res) => {
+  try {
+    const s = await bolPorToken((req.body || {}).t);
+    if (!s || s.estado === 'baja') return bolEnviar(res, bolPagCaducado(), 404);
+    const conContar = String((req.body || {}).contar) === '1';
+    if (s.estado === 'pendiente') {
+      await pool.execute("UPDATE boletin_suscriptores SET estado = 'activo', confirmado_en = NOW() WHERE id = ?", [s.id]);
+      anotarRegistro({ actor_tipo: 'sistema', actor_nombre: 'Sistema', tipo: 'sistema', accion: 'Boletín: alta confirmada', detalle: { origen: s.origen, contar: conContar } });
+    }
+    if (conContar && !s.contar) await bolPonerContar(s, true);
+    const n = await bolPorToken(s.token);
+    bolEnviar(res, bolPagSuscrito(n, s.estado === 'pendiente' ? 'Ya estás suscrito' : 'Hecho'));
+  } catch (e) { console.error('Boletín (confirmar):', e.message); bolEnviar(res, bolPagCaducado(), 500); }
+});
+app.post('/blog/boletin/contar', bolForm, async (req, res) => {
+  try {
+    const s = await bolPorToken((req.body || {}).t);
+    if (!s || s.estado !== 'activo') return bolEnviar(res, bolPagCaducado(), 404);
+    const si = String((req.body || {}).contar) === '1';
+    await bolPonerContar(s, si);
+    bolEnviar(res, bolPagSuscrito(await bolPorToken(s.token), si ? 'Gracias por contribuir a las estadísticas' : 'Ya no contribuyes a las estadísticas'));
+  } catch (e) { console.error('Boletín (contar):', e.message); bolEnviar(res, bolPagCaducado(), 500); }
+});
+// dejar de contribuir a las estadísticas es seguro con solo abrir el enlace (el correo lo dice así)
+app.get('/blog/boletin/sin-contar', async (req, res) => {
+  try {
+    if (req.query.t === 'prueba') return bolEnviar(res, bolPagPrueba());
+    const s = await bolPorToken(req.query.t);
+    if (!s || s.estado !== 'activo') return bolEnviar(res, bolPagCaducado(), 404);
+    if (s.contar) await bolPonerContar(s, false);
+    bolEnviar(res, bolPagSuscrito(await bolPorToken(s.token), 'Ya no contribuyes a las estadísticas'));
+  } catch (e) { console.error('Boletín (sin contar):', e.message); bolEnviar(res, bolPagCaducado(), 500); }
+});
+app.get('/blog/boletin/baja', async (req, res) => {
+  try {
+    if (req.query.t === 'prueba') return bolEnviar(res, bolPagPrueba());
+    const s = await bolPorToken(req.query.t);
+    if (!s) return bolEnviar(res, bolPagCaducado(), 404);
+    if (s.estado === 'baja') return bolEnviar(res, bolPagina('Baja', '<h1 class="ar-h1">Ya no recibes el boletín</h1><p>Si quieres volver a recibirlo, suscríbete de nuevo en el blog.</p>' + bolEnlaces('<a href="/blog#boletin">Volver a suscribirme</a>', BOL_IR_BLOG)));
+    const b = Number(req.query.b) || '';
+    bolEnviar(res, bolPagina('Darme de baja', '<h1 class="ar-h1">¿Dejar de recibir el boletín?</h1><p>Dejarás de recibirlo en <b>' + ESC_HTML(s.correo) + '</b>.</p>' +
+      '<form method="post" action="/blog/boletin/baja?t=' + s.token + (b ? '&amp;b=' + b : '') + '"><button class="bol-btn" type="submit">Darme de baja</button></form>' + bolEnlaces(BOL_IR_BLOG)));
+  } catch (e) { console.error('Boletín (baja):', e.message); bolEnviar(res, bolPagCaducado(), 500); }
+});
+// La baja: desde la página o con un clic desde el programa de correo (List-Unsubscribe-Post, RFC 8058)
+app.post('/blog/boletin/baja', bolForm, async (req, res) => {
+  try {
+    const s = await bolPorToken(req.query.t || (req.body || {}).t);
+    if (!s) return bolEnviar(res, bolPagCaducado(), 404);
+    if (s.estado !== 'baja') await bolDarDeBaja(s, Number(req.query.b) || null);
+    if ((req.body || {})['List-Unsubscribe'] === 'One-Click') return res.status(200).set('Cache-Control', 'no-store').json({ ok: true });
+    bolEnviar(res, bolPagina('Baja', '<h1 class="ar-h1">Ya no recibirás el boletín</h1><p>Hemos quitado <b>' + ESC_HTML(s.correo) + '</b> de la lista. Si ha sido sin querer, puedes volver a suscribirte cuando quieras.</p>' + bolEnlaces('<a href="/blog#boletin">Volver a suscribirme</a>', BOL_IR_BLOG)));
+  } catch (e) { console.error('Boletín (baja):', e.message); bolEnviar(res, bolPagCaducado(), 500); }
+});
+// Lo que se cuenta: el píxel (solo en los correos de quien lo permite) y los enlaces
+app.get('/blog/boletin/a/:tok.gif', async (req, res) => {
+  if (bolTokOk(req.params.tok)) await pool.execute('UPDATE boletin_entregas SET abierto_en = COALESCE(abierto_en, NOW()) WHERE token = ?', [req.params.tok]).catch(() => {});
+  res.status(200).set({ 'Content-Type': 'image/gif', 'Cache-Control': 'no-store, max-age=0', 'X-Robots-Tag': 'noindex' }).end(BOL_GIF);
+});
+async function bolDestino(envioId, n) {
+  const [f] = await pool.execute('SELECT items FROM boletin_envios WHERE id = ?', [envioId]);
+  if (!f.length) return null;
+  let items = []; try { items = JSON.parse(f[0].items); } catch (e) {}
+  const url = n === 0 ? bolBase() + '/blog' : (items[n - 1] && items[n - 1].url);
+  return typeof url === 'string' && url.startsWith(bolBase() + '/') ? url : null;   // solo a páginas de Acros
+}
+async function bolContarClic(envioId, n) { await pool.execute('INSERT INTO boletin_clics (envio_id, enlace, n) VALUES (?, ?, 1) ON DUPLICATE KEY UPDATE n = n + 1', [envioId, n]); }
+app.get('/blog/boletin/e/:tok/:n', async (req, res) => {
+  try {
+    const n = Number(req.params.n); if (!bolTokOk(req.params.tok) || !Number.isInteger(n) || n < 0 || n > 60) return res.redirect(302, bolBase() + '/blog');
+    const [f] = await pool.execute('SELECT envio_id FROM boletin_entregas WHERE token = ?', [req.params.tok]);
+    if (!f.length) return res.redirect(302, bolBase() + '/blog');
+    const url = await bolDestino(f[0].envio_id, n);
+    await pool.execute('UPDATE boletin_entregas SET clic_en = COALESCE(clic_en, NOW()), abierto_en = COALESCE(abierto_en, NOW()) WHERE token = ?', [req.params.tok]);
+    if (url) await bolContarClic(f[0].envio_id, n);
+    res.set('Cache-Control', 'no-store').redirect(302, url || bolBase() + '/blog');
+  } catch (e) { res.redirect(302, bolBase() + '/blog'); }
+});
+app.get('/blog/boletin/ir/:envio/:n', async (req, res) => {
+  try {
+    const e = Number(req.params.envio), n = Number(req.params.n);
+    if (!Number.isInteger(e) || !Number.isInteger(n) || n < 0 || n > 60) return res.redirect(302, bolBase() + '/blog');
+    const url = await bolDestino(e, n);
+    if (url) await bolContarClic(e, n);
+    res.set('Cache-Control', 'no-store').redirect(302, url || bolBase() + '/blog');
+  } catch (x) { res.redirect(302, bolBase() + '/blog'); }
+});
+
+// ---- La caja de la portada del blog (bloque «boletin» de «Editar la web»)
+async function htmlCajaBoletin(D, editar) {
+  if (!editar && !(await boletinActivo())) return '';
+  const E = (et, at, k, d) => twEl(D, et, at, k, d);
+  return '<section class="bp-news" id="boletin" aria-label="Boletín"><div>' + E('h2', '', 'blog.boletin.titulo', 'Lo nuevo, en tu correo') + E('p', '', 'blog.boletin.texto', 'Una vez al mes: lo que ha cambiado en la fiscalidad de las criptomonedas y lo último del blog.') + '</div>' +
+    '<form method="post" action="/blog/boletin/suscribir" data-bol-form><input type="email" name="correo" required maxlength="190" autocomplete="email" placeholder="Tu correo" aria-label="Tu correo">' +
+    '<span class="hp" aria-hidden="true"><input type="text" name="hp" tabindex="-1" autocomplete="off"></span>' + E('button', 'type="submit"', 'blog.boletin.boton', 'Suscribirme') + '</form>' +
+    '<p class="err" data-bol-err aria-live="polite"></p>' +
+    '<small class="bp-news-pie">' + E('span', '', 'blog.boletin.pie', 'Cada correo lleva su enlace para darte de baja.') + ' <a href="/legal#privacidad">' + twTexto(D, 'blog.boletin.datos', 'Cómo tratamos tus datos') + '</a></small>' +
+    '<script>(function(){var f=document.querySelector("[data-bol-form]");if(!f||!window.fetch)return;var s=f.closest(".bp-news"),e=s.querySelector("[data-bol-err]");' +
+    'f.addEventListener("submit",function(ev){ev.preventDefault();var b=f.querySelector("button"),c=f.correo.value.trim();e.textContent="";b.disabled=true;' +
+    'fetch(f.action,{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded","Accept":"application/json"},body:new URLSearchParams(new FormData(f)).toString()})' +
+    '.then(function(r){return r.json().catch(function(){return{}}).then(function(j){if(!r.ok)throw new Error(j.error||"No hemos podido apuntarte ahora mismo. Inténtalo en un rato.");return j})})' +
+    '.then(function(){var p=document.createElement("p");p.className="ok";p.innerHTML="<b>Te hemos mandado un correo a "+c.replace(/[&<>\\"]/g,"")+".</b> Confírmalo y empezarás a recibirlo.";f.replaceWith(p)})' +
+    '.catch(function(x){e.textContent=x.message;b.disabled=false})});})();</script></section>';
+}
+
+// ---- El Área: el cliente lo activa o lo quita (Ajustes → Notificaciones)
+app.get('/api/boletin/cliente', requiereSesionCliente, async (req, res) => {
+  try {
+    const activo = await boletinActivo();
+    const s = activo ? await bolPorCorreo(String(req.cliente.correo || '').trim().toLowerCase()) : null;
+    res.json({ activo, suscrito: !!(s && s.estado === 'activo'), contar: !!(s && s.estado === 'activo' && s.contar) });
+  } catch (e) { console.error('Boletín (Área):', e.message); res.status(500).json({ error: 'No se pudo cargar' }); }
+});
+app.put('/api/boletin/cliente', requiereSesionCliente, async (req, res) => {
+  try {
+    if (!(await boletinActivo())) return res.status(404).json({ error: 'El boletín no está disponible' });
+    const correo = String(req.cliente.correo || '').trim().toLowerCase(), quiere = !!(req.body || {}).suscrito;
+    if (!bolCorreoOk(correo)) return res.status(400).json({ error: 'Tu cuenta no tiene un correo válido' });
+    let s = await bolPorCorreo(correo);
+    if (quiere && !(s && s.estado === 'activo')) {
+      if (s) await pool.execute("UPDATE boletin_suscriptores SET estado = 'activo', origen = 'cliente', cliente_id = ?, simulacros_id = NULL, token = ?, confirmado_en = NOW(), baja_en = NULL, baja_envio_id = NULL WHERE id = ?", [req.cliente.id, bolToken(), s.id]);
+      else await pool.execute("INSERT INTO boletin_suscriptores (correo, origen, cliente_id, estado, token, confirmado_en) VALUES (?, 'cliente', ?, 'activo', ?, NOW())", [correo, req.cliente.id, bolToken()]);
+      s = await bolPorCorreo(correo);
+      anotarRegistro({ actor_tipo: 'cliente', actor_id: req.cliente.id, actor_nombre: req.cliente.nombre || 'Cliente', tipo: 'cliente', accion: 'Boletín: lo activa en su área' });
+      try { await bolMandar(Object.assign({}, s, { nombre: req.cliente.nombre }), 'bienvenida'); } catch (e) { console.error('Boletín (bienvenida):', e.message); }
+    } else if (!quiere && s && s.estado !== 'baja') await bolDarDeBaja(s, null);
+    s = await bolPorCorreo(correo);
+    res.json({ ok: true, suscrito: !!(s && s.estado === 'activo'), contar: !!(s && s.estado === 'activo' && s.contar) });
+  } catch (e) { console.error('Boletín (Área):', e.message); res.status(500).json({ error: 'No se pudo guardar' }); }
+});
+
+// ---- El correo del boletín
+async function bolCandidatos(desde) {
+  const base = bolBase(), out = [];
+  const [a] = await pool.query('SELECT id, tipo, slug, publicado, publicado_en FROM articulos WHERE publicado IS NOT NULL AND publicado_en > ? ORDER BY publicado_en DESC LIMIT 40', [desde]);
+  for (const x of a) { let d = {}; try { d = JSON.parse(x.publicado); } catch (e) {} const guia = x.tipo === 'guia';
+    out.push({ clave: 'a' + x.id, tipo: guia ? 'Guía' : 'Artículo', titulo: String(d.titulo || (guia ? 'Guía de ' + (d.exchange || x.slug) : x.slug)).slice(0, 200), descripcion: String(d.entradilla || '').slice(0, 300), url: base + (guia ? '/guias/' : '/articulos/') + x.slug, publicado_en: x.publicado_en }); }
+  try {
+    const [p] = await pool.query("SELECT id, slug, titulo, tema, publicado_en FROM preguntas WHERE estado = 'publicada' AND slug IS NOT NULL AND publicado_en > ? ORDER BY publicado_en DESC LIMIT 40", [desde]);
+    for (const x of p) out.push({ clave: 'p' + x.id, tipo: 'Pregunta', titulo: String(x.titulo || x.slug).slice(0, 200), descripcion: 'Respondida por el equipo de Acros.', url: base + '/preguntas/' + x.slug, publicado_en: x.publicado_en });
+  } catch (e) { if (e.code !== 'ER_NO_SUCH_TABLE') throw e; }
+  return out.sort((x, y) => new Date(y.publicado_en) - new Date(x.publicado_en));
+}
+async function bolDesde() {
+  const [[u]] = await pool.query("SELECT MAX(creado_en) f FROM boletin_envios WHERE estado <> 'error'");
+  return u.f || new Date(Date.now() - 31 * 864e5);
+}
+// Lo que llega del panel: asunto, entradilla y las claves elegidas; las cifras y las direcciones las pone el servidor
+async function bolPreparar(b) {
+  const asunto = bolLimpio(b.asunto, 200) || bolAsuntoDef(), entradilla = bolLimpio(b.entradilla, 2000);
+  const claves = Array.isArray(b.items) ? b.items.map(String).slice(0, 30) : [];
+  const cand = await bolCandidatos(new Date(Date.now() - 400 * 864e5));
+  const items = claves.map(k => cand.find(c => c.clave === k)).filter(Boolean).map(({ tipo, titulo, descripcion, url }) => ({ tipo, titulo, descripcion, url }));
+  return { asunto, entradilla, items };
+}
+// enlaces: n = 0 «Ver todo en el blog»; n = i + 1 cada pieza. contar: con su señal; si no, el del envío (sin saber quién)
+function bolCorreoBoletin(env, dest) {
+  const base = bolBase(), prueba = !dest, tok = dest && dest.contar ? dest.token : null;
+  const enlace = n => prueba ? (n === 0 ? base + '/blog' : env.items[n - 1].url) : tok ? base + '/blog/boletin/e/' + tok + '/' + n : base + '/blog/boletin/ir/' + env.id + '/' + n;
+  const t = prueba ? 'prueba' : dest.suscriptor_token, bajaUrl = base + '/blog/boletin/baja?t=' + t + (prueba ? '' : '&b=' + env.id);
+  const pieza = (x, i) => '<span style="font-size:11.5px; letter-spacing:.06em; text-transform:uppercase; color:#8A8378;">' + ESC_HTML(x.tipo) + '</span><br><a href="' + ESC_HTML(enlace(i + 1)) + '" style="color:#23402F; font-weight:bold; text-decoration:none; font-size:16px;">' + ESC_HTML(x.titulo) + '</a>' + (x.descripcion ? '<br><span style="color:#6B655C;">' + ESC_HTML(x.descripcion) + '</span>' : '');
+  const entr = env.entradilla ? ESC_HTML(env.entradilla).replace(/\n{2,}/g, '</p><p style="margin:12px 0 0;">').replace(/\n/g, '<br>') : '';
+  const motivo = BOL_ORIGEN[prueba ? 'blog' : dest.origen] || BOL_ORIGEN.blog;
+  const contar = !prueba && dest.contar;
+  const nota = 'Te llega porque ' + motivo + '. <a href="' + ESC_HTML(bajaUrl) + '" style="color:#6B655C;">Darme de baja</a>' +
+    (contar || prueba ? ' o <a href="' + ESC_HTML(base + '/blog/boletin/sin-contar?t=' + t) + '" style="color:#6B655C;">dejar de contribuir a las estadísticas</a>.' : '. Si quieres, puedes <a href="' + ESC_HTML(base + '/blog/boletin/confirmar?t=' + t + '&contar=1') + '" style="color:#6B655C;">contribuir a las estadísticas de Acros</a>.');
+  const c = plantillaCorreo({ titulo: env.asunto, parrafos: ['Hola:'].concat(entr ? [entr] : [], env.items.map(pieza)), boton: { texto: 'Ver todo en el blog', url: enlace(0) }, nota });
+  let html = c.html;
+  if (contar && tok) html = html.replace('</body>', '<img src="' + base + '/blog/boletin/a/' + tok + '.gif" width="1" height="1" alt="" style="display:block; border:0; width:1px; height:1px;"></body>');
+  const texto = [env.asunto, '', 'Hola:', env.entradilla || ''].concat(env.items.flatMap((x, i) => ['', x.tipo.toUpperCase() + ': ' + x.titulo, x.descripcion || '', enlace(i + 1)]),
+    ['', 'Ver todo en el blog: ' + enlace(0), '', 'Te llega porque ' + motivo + '. Darme de baja: ' + bajaUrl, '', 'Acros, tu asesoría fiscal de criptoactivos. acrosfi.es / ' + telAcros().mostrar]).join('\n');
+  return { html, texto, baja: bajaUrl };
+}
+// El envío, en segundo plano y de pocos en pocos. Si el servidor se reinicia, sigue donde iba al arrancar.
+const bolEnCurso = new Set();
+async function bolEnviarTodo(envioId) {
+  if (bolEnCurso.has(envioId)) return; bolEnCurso.add(envioId);
+  try {
+    const [[e]] = await pool.query('SELECT * FROM boletin_envios WHERE id = ?', [envioId]); if (!e) return;
+    const env = { id: e.id, asunto: e.asunto, entradilla: e.entradilla, items: JSON.parse(e.items) };
+    for (;;) {
+      const [lote] = await pool.query(`SELECT x.id, x.token, x.contaba, s.correo, s.origen, s.token suscriptor_token, s.contar FROM boletin_entregas x JOIN boletin_suscriptores s ON s.id = x.suscriptor_id
+        WHERE x.envio_id = ? AND x.enviado = 0 AND x.error IS NULL AND s.estado = 'activo' ORDER BY x.id LIMIT 3`, [envioId]);
+      if (!lote.length) break;
+      await Promise.all(lote.map(async d => {
+        try {
+          const c = bolCorreoBoletin(env, Object.assign({}, d, { contar: d.contaba && d.contar }));
+          await enviarCorreo(d.correo, env.asunto, c.html, c.texto, { cabeceras: { 'List-Unsubscribe': '<' + c.baja + '>', 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' } });
+          await pool.execute('UPDATE boletin_entregas SET enviado = 1 WHERE id = ?', [d.id]);
+        } catch (x) { await pool.execute('UPDATE boletin_entregas SET error = ? WHERE id = ?', [String(x.message || 'error').slice(0, 200), d.id]); }
+      }));
+      await pool.execute('UPDATE boletin_envios SET n_enviados = (SELECT COUNT(*) FROM boletin_entregas WHERE envio_id = ? AND enviado = 1), n_fallos = (SELECT COUNT(*) FROM boletin_entregas WHERE envio_id = ? AND error IS NOT NULL) WHERE id = ?', [envioId, envioId, envioId]);
+    }
+    // quien se dio de baja mientras se enviaba ya no lo recibe: esas entregas no cuentan
+    await pool.execute('DELETE FROM boletin_entregas WHERE envio_id = ? AND enviado = 0 AND error IS NULL', [envioId]);
+    await pool.execute("UPDATE boletin_envios SET estado = 'enviado', terminado_en = NOW(), n_total = (SELECT COUNT(*) FROM boletin_entregas WHERE envio_id = ?) WHERE id = ?", [envioId, envioId]);
+    anotarRegistro({ actor_tipo: 'sistema', actor_nombre: 'Sistema', tipo: 'sistema', accion: 'Boletín enviado', detalle: { envio: envioId, asunto: e.asunto } });
+  } catch (x) { console.error('Boletín (envío ' + envioId + '):', x.message); }
+  finally { bolEnCurso.delete(envioId); }
+}
+setTimeout(() => {
+  asegurarBoletin().then(async () => { const [f] = await pool.query("SELECT id FROM boletin_envios WHERE estado = 'enviando'"); for (const x of f) bolEnviarTodo(x.id); })
+    .catch(e => console.error('Boletín (arranque):', e.message));
+}, 4000);
+
+// ---- Panel: Blog → «Boletín» (jefe, encargado y marketing; encenderlo, solo jefe)
+const puedeBoletin = requiereRol('jefe', 'encargado', 'marketing');
+const bolPct = (a, b) => b ? Math.round(a / b * 100) : null;
+app.get('/api/admin/boletin', requiereSesionAsesor, puedeBoletin, async (req, res) => {
+  try {
+    await boletinSincronizar();
+    const ajustes = await boletinAjustes(), borrador = await bolBorrador();
+    const [[c]] = await pool.query(`SELECT SUM(estado = 'activo') reciben, SUM(estado = 'activo' AND origen = 'blog') blog, SUM(estado = 'activo' AND origen = 'simulacros') simulacros,
+      SUM(estado = 'activo' AND origen = 'cliente') clientes, SUM(estado = 'pendiente') sin_confirmar, SUM(estado = 'activo' AND contar = 1) contar FROM boletin_suscriptores`);
+    const cifras = Object.fromEntries(Object.entries(c).map(([k, v]) => [k, Number(v) || 0]));
+    const desde = await bolDesde();
+    const items = (await bolCandidatos(desde)).map(x => Object.assign(x, { marcado: !(borrador.quitados || []).includes(x.clave) }));
+    const [envs] = await pool.query('SELECT id, asunto, estado, creado_en, terminado_en, n_total, n_enviados, n_fallos, enviado_por_nombre, items FROM boletin_envios ORDER BY id DESC LIMIT 24');
+    const envios = [];
+    for (const e of envs) {
+      const [[s]] = await pool.query('SELECT SUM(contaba = 1) contaban, SUM(contaba = 1 AND (abierto_en IS NOT NULL OR clic_en IS NOT NULL)) abren, SUM(contaba = 1 AND clic_en IS NOT NULL) clic FROM boletin_entregas WHERE envio_id = ? AND enviado = 1', [e.id]);
+      const [[v]] = await pool.query('SELECT COALESCE(SUM(n), 0) visitas FROM boletin_clics WHERE envio_id = ?', [e.id]);
+      const [[b]] = await pool.query('SELECT COUNT(*) bajas FROM boletin_suscriptores WHERE baja_envio_id = ?', [e.id]);
+      const contaban = Number(s.contaban) || 0, abren = Number(s.abren) || 0, clic = Number(s.clic) || 0;
+      envios.push({ id: e.id, asunto: e.asunto, estado: e.estado, fecha: e.creado_en, enviados: e.n_enviados, total: e.n_total, fallos: e.n_fallos, por: e.enviado_por_nombre,
+        contaban, abren, abren_pct: bolPct(abren, contaban), clic, clic_pct: bolPct(clic, contaban), visitas: Number(v.visitas) || 0, bajas: Number(b.bajas) || 0 });
+    }
+    // el último enviado, enlace a enlace
+    let enlaces = null; const ult = envs.find(e => e.estado === 'enviado');
+    if (ult) {
+      let its = []; try { its = JSON.parse(ult.items); } catch (e) {}
+      const [cl] = await pool.query('SELECT enlace, n FROM boletin_clics WHERE envio_id = ? ORDER BY n DESC', [ult.id]);
+      enlaces = { asunto: ult.asunto, lista: cl.map(x => ({ titulo: x.enlace === 0 ? 'Ver todo en el blog' : (its[x.enlace - 1] || {}).titulo || '(enlace ' + x.enlace + ')', n: x.n })) };
+    }
+    // altas y bajas de los últimos seis meses
+    const [ab] = await pool.query(`SELECT m, SUM(a) altas, SUM(b) bajas FROM (
+      SELECT DATE_FORMAT(confirmado_en, '%Y-%m') m, 1 a, 0 b FROM boletin_suscriptores WHERE confirmado_en >= DATE_FORMAT(NOW() - INTERVAL 5 MONTH, '%Y-%m-01')
+      UNION ALL SELECT DATE_FORMAT(baja_en, '%Y-%m') m, 0 a, 1 b FROM boletin_suscriptores WHERE baja_en >= DATE_FORMAT(NOW() - INTERVAL 5 MONTH, '%Y-%m-01')) t GROUP BY m`);
+    const meses = []; const hoy = new Date();
+    for (let i = 5; i >= 0; i--) { const d = new Date(hoy.getFullYear(), hoy.getMonth() - i, 1), k = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'), x = ab.find(r => r.m === k) || {};
+      meses.push({ mes: k, nombre: BOL_MESES[d.getMonth()].slice(0, 3), altas: Number(x.altas) || 0, bajas: Number(x.bajas) || 0 }); }
+    res.json({ ajustes, puede_encender: tieneRol(req, 'jefe'), cifras, borrador: { asunto: borrador.asunto || bolAsuntoDef(), entradilla: borrador.entradilla || '', asunto_def: bolAsuntoDef() },
+      mes: bolMes(), desde, items, envios, enlaces, meses, correo_prueba: req.asesor.correo || null, url_blog: bolBase() + '/blog#boletin' });
+  } catch (e) { console.error('Boletín (panel):', e.message); res.status(500).json({ error: 'No se pudo cargar el boletín' }); }
+});
+app.put('/api/admin/boletin/ajustes', requiereSesionAsesor, requiereRol('jefe'), async (req, res) => {
+  try {
+    const v = Object.assign({}, await boletinAjustes(), { activo: !!(req.body || {}).activo, por: req.asesor.nombre || null, en: new Date().toISOString() });
+    await pool.execute("INSERT INTO ajustes (clave, valor) VALUES ('boletin', ?) ON DUPLICATE KEY UPDATE valor = VALUES(valor)", [JSON.stringify(v)]);
+    bolCache = { t: 0, v: null };
+    anotarRegistro({ actor_tipo: 'asesor', actor_id: req.asesor.id, actor_nombre: req.asesor.nombre, tipo: 'ajustes', accion: v.activo ? 'Boletín encendido' : 'Boletín apagado' });
+    res.json({ ok: true, ajustes: v });
+  } catch (e) { console.error('Boletín (ajustes):', e.message); res.status(500).json({ error: 'No se pudo guardar' }); }
+});
+app.put('/api/admin/boletin/borrador', requiereSesionAsesor, puedeBoletin, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const v = { asunto: bolLimpio(b.asunto, 200), entradilla: bolLimpio(b.entradilla, 2000), quitados: Array.isArray(b.quitados) ? b.quitados.map(String).filter(k => /^[ap]\d{1,9}$/.test(k)).slice(0, 200) : [] };
+    await pool.execute("INSERT INTO ajustes (clave, valor) VALUES ('boletin_borrador', ?) ON DUPLICATE KEY UPDATE valor = VALUES(valor)", [JSON.stringify(v)]);
+    res.json({ ok: true });
+  } catch (e) { console.error('Boletín (borrador):', e.message); res.status(500).json({ error: 'No se pudo guardar' }); }
+});
+app.post('/api/admin/boletin/vista', requiereSesionAsesor, puedeBoletin, async (req, res) => {
+  try { const env = await bolPreparar(req.body || {}); res.json({ html: bolCorreoBoletin(env, null).html, asunto: env.asunto }); }
+  catch (e) { console.error('Boletín (vista):', e.message); res.status(500).json({ error: 'No se pudo preparar' }); }
+});
+app.post('/api/admin/boletin/prueba', requiereSesionAsesor, puedeBoletin, async (req, res) => {
+  try {
+    if (!req.asesor.correo) return res.status(400).json({ error: 'Tu cuenta no tiene correo' });
+    const env = await bolPreparar(req.body || {});
+    if (!env.items.length && !env.entradilla) return res.status(400).json({ error: 'No hay nada que contar: marca algo del blog o escribe lo que ha cambiado' });
+    const c = bolCorreoBoletin(env, null);
+    await enviarCorreo(req.asesor.correo, '[Prueba] ' + env.asunto, c.html, c.texto);
+    res.json({ ok: true, correo: req.asesor.correo });
+  } catch (e) { console.error('Boletín (prueba):', e.message); res.status(500).json({ error: 'No se pudo mandar la prueba' }); }
+});
+app.post('/api/admin/boletin/enviar', requiereSesionAsesor, puedeBoletin, async (req, res) => {
+  const conn = await pool.getConnection();
+  try {
+    if (!(await boletinActivo())) return res.status(409).json({ error: 'El boletín está apagado. Enciéndelo antes de enviar (un jefe, en esta misma pantalla).' });
+    if (req.body.confirmado !== true) return res.status(400).json({ error: 'Falta confirmar el envío' });
+    const env = await bolPreparar(req.body || {});
+    if (!env.items.length && !env.entradilla) return res.status(400).json({ error: 'No hay nada que contar: marca algo del blog o escribe lo que ha cambiado' });
+    await boletinSincronizar();
+    await conn.beginTransaction();
+    const [enc] = await conn.query("SELECT id FROM boletin_envios WHERE estado = 'enviando' FOR UPDATE");
+    if (enc.length) { await conn.rollback(); return res.status(409).json({ error: 'Ya hay un boletín enviándose. Espera a que termine.' }); }
+    const [dest] = await conn.query("SELECT id, contar FROM boletin_suscriptores WHERE estado = 'activo' ORDER BY id");
+    if (!dest.length) { await conn.rollback(); return res.status(400).json({ error: 'Todavía no lo recibe nadie' }); }
+    const [r] = await conn.execute('INSERT INTO boletin_envios (asunto, entradilla, items, estado, enviado_por, enviado_por_nombre, n_total) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [env.asunto, env.entradilla || null, JSON.stringify(env.items), 'enviando', req.asesor.id, req.asesor.nombre || null, dest.length]);
+    for (let i = 0; i < dest.length; i += 200) {
+      const trozo = dest.slice(i, i + 200);
+      await conn.query('INSERT INTO boletin_entregas (envio_id, suscriptor_id, contaba, token) VALUES ' + trozo.map(() => '(?, ?, ?, ?)').join(', '),
+        trozo.flatMap(d => [r.insertId, d.id, d.contar ? 1 : 0, d.contar ? bolToken() : null]));
+    }
+    await conn.commit();
+    // el borrador vuelve a empezar (el siguiente recoge lo que se publique desde ahora)
+    await pool.execute("DELETE FROM ajustes WHERE clave = 'boletin_borrador'").catch(() => {});
+    anotarRegistro({ actor_tipo: 'asesor', actor_id: req.asesor.id, actor_nombre: req.asesor.nombre, tipo: 'blog', accion: 'Boletín: envío', detalle: { envio: r.insertId, asunto: env.asunto, personas: dest.length } });
+    bolEnviarTodo(r.insertId);
+    res.json({ ok: true, envio: r.insertId, total: dest.length });
+  } catch (e) { try { await conn.rollback(); } catch (x) {} console.error('Boletín (enviar):', e.message); res.status(500).json({ error: 'No se pudo enviar' }); }
+  finally { conn.release(); }
+});
+setTimeout(() => { asegurarBoletin().catch(e => console.error('Boletín (tablas):', e.message)); }, 3000);
+
+
+// ================================================================
+// CONTACTO Y COLABORADORAS (08/12/2026, Bernardo: muestras aprobadas, «el resto ok todo»)
+// Web pública → «Contacto»: el teléfono y WhatsApp (con sus mensajes), en un solo sitio. En la web los cambia acros_web.js
+// al cargar cada página (enlaces tel:, textos, WhatsApp con su mensaje y el QR de «Llámanos»); lo que escribe el servidor
+// (correos, páginas de error, el lector, el boletín, el Área sin asesor y llms.txt) sale ya con el número de aquí.
+// Web pública → «Colaboradoras»: las empresas de Inicio (nombre, web y orden), con el logo del catálogo de «Plataformas y
+// logos» (lo que se cambie allí, cambia aquí).
+// ================================================================
+const CONTACTO_DEF = {
+  tel: { prefijo: '+34', numero: '668 17 00 20' },
+  whatsapp: { mismo: true, prefijo: '+34', numero: '668 17 00 20' },
+  mensajes: {
+    particulares: { es: 'Hola, quiero información sobre mis impuestos cripto.', en: 'Hi, I would like information about my crypto taxes.' },
+    empresas: { es: 'Hola, escribo de parte de una empresa y quiero información sobre la colaboración con Acros.', en: "Hi, I'm writing on behalf of a business and would like information about working with Acros." },
+    anuncio: { es: 'Hola, vengo del anuncio y quiero un presupuesto.', en: 'Hi, I came from the ad and would like a quote.' },
+  },
+};
+const COLAB_DEF = { titulo: { es: 'Empresas con las que hemos trabajado', en: 'Companies we have worked with' },
+  empresas: [{ clave: 'ath21', nombre: 'ATH21', web: 'https://ath21.com/' }, { clave: 'taxdown', nombre: 'TaxDown', web: 'https://taxdown.es/' }, { clave: 'agoris', nombre: 'Agoris', web: 'https://agoris.es/#quisom' }, { clave: 'gizatech', nombre: 'Gizatech', web: 'https://www.gizatech.xyz/' }] };
+// El número como se ve: los de España (+34 y nueve cifras), de tres en tres y de dos en dos; los demás, como se escriban
+function telNorm(prefijo, numero) {
+  const p = String(prefijo || '+34').trim(), d = String(numero || '').replace(/\D/g, '');
+  const mostrar = p === '+34' && d.length === 9 ? d.slice(0, 3) + ' ' + d.slice(3, 5) + ' ' + d.slice(5, 7) + ' ' + d.slice(7) : String(numero || '').replace(/\s+/g, ' ').trim();
+  return { prefijo: p, digitos: d, mostrar, intl: p + ' ' + mostrar, href: 'tel:' + p + d, wa: p.replace(/\D/g, '') + d };
+}
+let contactoPublicado = null;   // lo que se publicó en el panel (o null: lo de siempre)
+function telAcros() {
+  const c = contactoPublicado || CONTACTO_DEF, t = telNorm(c.tel.prefijo, c.tel.numero);
+  const w = c.whatsapp && c.whatsapp.mismo === false ? telNorm(c.whatsapp.prefijo, c.whatsapp.numero) : t;
+  return Object.assign({}, t, { wa: w.wa, wa_mostrar: w.mostrar, mensajes: c.mensajes });
+}
+// Cambia el número de siempre por el publicado, en cualquier texto que escriba el servidor
+function conTelAcros(s) {
+  if (typeof s !== 'string' || !contactoPublicado) return s;
+  const t = telAcros();
+  if (t.href === 'tel:+34668170020' && t.wa === '34668170020') return s;
+  return s.split('+34 668 17 00 20').join(t.intl).split('668 17 00 20').join(t.mostrar).split('tel:+34668170020').join(t.href).split('wa.me/34668170020').join('wa.me/' + t.wa);
+}
+async function cargarContacto() {
+  try {
+    const [f] = await pool.execute("SELECT datos FROM web_contenido WHERE clave = 'contacto'");
+    contactoPublicado = f.length ? validarContactoWeb(JSON.parse(f[0].datos)) : null;
+  } catch (e) { if (e.code !== 'ER_NO_SUCH_TABLE') console.error('Contacto:', e.message); }
+}
+setTimeout(cargarContacto, 2500);
+setInterval(cargarContacto, 60000).unref();   // por si se publicó desde otra máquina del servidor
+
+const conTxt = (x, def, max) => { const s = String(x == null ? '' : x).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max); return s || def; };
+function validarContactoWeb(d) {
+  d = d && typeof d === 'object' ? d : {};
+  const tel = d.tel || {}, wa = d.whatsapp || {}, m = d.mensajes || {};
+  const pref = x => { const s = String(x || '').trim(); return /^\+\d{1,4}$/.test(s) ? s : null; };
+  const num = x => { const s = String(x || '').replace(/\s+/g, ' ').trim(), n = s.replace(/\D/g, '').length; return /^[\d ]{6,24}$/.test(s) && n >= 6 && n <= 15 ? s : null; };
+  const p1 = pref(tel.prefijo), n1 = num(tel.numero);
+  if (!p1 || !n1) throw errorWeb('El teléfono no parece válido: elige el prefijo y escribe el número, solo con cifras.');
+  const mismo = wa.mismo !== false;
+  let p2 = p1, n2 = n1;
+  if (!mismo) { p2 = pref(wa.prefijo); n2 = num(wa.numero); if (!p2 || !n2) throw errorWeb('El número de WhatsApp no parece válido.'); }
+  const mensajes = {};
+  for (const k of Object.keys(CONTACTO_DEF.mensajes)) mensajes[k] = { es: conTxt((m[k] || {}).es, CONTACTO_DEF.mensajes[k].es, 300), en: conTxt((m[k] || {}).en, CONTACTO_DEF.mensajes[k].en, 300) };
+  return { tel: { prefijo: p1, numero: telNorm(p1, n1).mostrar }, whatsapp: { mismo, prefijo: p2, numero: telNorm(p2, n2).mostrar }, mensajes };
+}
+function validarColaboradorasWeb(d) {
+  d = d && typeof d === 'object' ? d : {};
+  const t = d.titulo || {}, vistos = new Set();
+  const empresas = (Array.isArray(d.empresas) ? d.empresas : []).slice(0, 24).map(e => {
+    const web = String((e && e.web) || '').trim();
+    return { clave: String((e && e.clave) || '').trim().toLowerCase(), nombre: conTxt(e && e.nombre, '', 80), web: /^https?:\/\/[^\s"'<>]{1,190}$/.test(web) ? web : '' };
+  }).filter(e => /^[a-z0-9-]{1,60}$/.test(e.clave) && e.nombre && !vistos.has(e.clave) && vistos.add(e.clave));
+  return { titulo: { es: conTxt(t.es, COLAB_DEF.titulo.es, 120), en: conTxt(t.en, COLAB_DEF.titulo.en, 120) }, empresas };
+}
+async function colaboradorasEnCatalogo(limpio) {
+  const cat = await plataformasActivas();
+  for (const e of limpio.empresas) if (!cat.some(p => p.clave === e.clave)) throw errorWeb('«' + e.nombre + '» no está en el catálogo de logos (Plataformas y logos). Vuelve a elegirla.');
+}
+// Lo que lee la web: cada empresa con el logo del catálogo (las que ya no están en él, fuera)
+async function colaboradorasPublicas(c) {
+  const cat = await plataformasActivas();
+  return { titulo: c.titulo, empresas: (c.empresas || []).map(e => { const p = cat.find(x => x.clave === e.clave); return p ? Object.assign({}, e, { logo: urlLogo(p) }) : null; }).filter(Boolean) };
+}
+// Lo que cambió en cada versión (Historial)
+function cambiosContactoWeb(clave, a, d) {
+  a = a || {}; d = d || {}; const c = [], igual = (x, y) => JSON.stringify(x || null) === JSON.stringify(y || null);
+  if (clave === 'contacto') {
+    const ta = a.tel ? telNorm(a.tel.prefijo, a.tel.numero).intl : null, td = d.tel ? telNorm(d.tel.prefijo, d.tel.numero).intl : null;
+    if (ta !== td) c.push({ k: 'contacto_tel', antes: ta, despues: td });
+    const wa = a.whatsapp ? (a.whatsapp.mismo !== false ? 'mismo' : telNorm(a.whatsapp.prefijo, a.whatsapp.numero).intl) : null, wd = d.whatsapp ? (d.whatsapp.mismo !== false ? 'mismo' : telNorm(d.whatsapp.prefijo, d.whatsapp.numero).intl) : null;
+    if (wa !== wd) c.push({ k: 'contacto_wa', antes: wa, despues: wd });
+    for (const k of Object.keys(CONTACTO_DEF.mensajes)) for (const i of ['es', 'en']) if (!igual(((a.mensajes || {})[k] || {})[i], ((d.mensajes || {})[k] || {})[i])) c.push({ k: 'contacto_msg', tipo: k, idioma: i });
+  } else {
+    const ea = new Map((a.empresas || []).map(e => [e.clave, e])), ed = new Map((d.empresas || []).map(e => [e.clave, e]));
+    for (const [k, e] of ed) if (!ea.has(k)) c.push({ k: 'colab_alta', nombre: e.nombre });
+    for (const [k, e] of ea) if (!ed.has(k)) c.push({ k: 'colab_baja', nombre: e.nombre });
+    for (const [k, e] of ed) { const x = ea.get(k); if (x && (x.nombre !== e.nombre || x.web !== e.web)) c.push({ k: 'colab_edita', nombre: e.nombre }); }
+    const comunes = [...ed.keys()].filter(k => ea.has(k)), antes = [...ea.keys()].filter(k => ed.has(k));
+    if (!igual(comunes, antes)) c.push({ k: 'colab_orden' });
+    if (!igual(a.titulo, d.titulo)) c.push({ k: 'colab_titulo' });
+  }
+  return c.length ? c : [{ k: 'sin_cambios' }];
+}
+
+// Las empresas de Inicio, al catálogo de logos (una vez): así se pueden elegir y cambiar desde el panel.
+// COLAB_LOGOS lo pone aplicar_contacto.py con los logos que trae inicio.html.
+async function sembrarColaboradoras() {
+  try {
+    for (const e of COLAB_DEF.empresas) {
+      await pool.execute("INSERT IGNORE INTO plataformas (clave, nombre, tipo, alias, web) VALUES (?, ?, 'empresa', '[]', ?)", [e.clave, e.nombre, e.web]);
+      const l = COLAB_LOGOS[e.clave];
+      if (l) await pool.execute('UPDATE plataformas SET logo_tipo = ?, logo_datos = ?, logo_actualizado_en = NOW() WHERE clave = ? AND logo_datos IS NULL', [l.tipo, Buffer.from(l.datos, 'base64'), e.clave]);
+    }
+    platOlvidar();
+  } catch (e) {
+    if (e.code === 'ER_NO_SUCH_TABLE') return setTimeout(sembrarColaboradoras, 5000);
+    console.error('Colaboradoras (catálogo):', e.message);
+  }
+}
+setTimeout(sembrarColaboradoras, 6000);
+
+const COLAB_LOGOS = {"ath21": {"tipo": "image/jpeg", "datos": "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"}, "taxdown": {"tipo": "image/jpeg", "datos": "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"}, "agoris": {"tipo": "image/png", "datos": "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"}, "gizatech": {"tipo": "image/jpeg", "datos": "/9j/4AAQSkZJRgABAQAAAQABAAD/2wCEAAkGBwgHBhUIBxMWFRUWFh4ZFRUVFhUZGBUdFR0WFhUTFRUYHSggGBolHBUVITIhJSkrLi4uFx8zODMtNygtLisBCgoKBQUFDgUFDisZExkrKysrKysrKysrKysrKysrKysrKysrKysrKysrKysrKysrKysrKysrKysrKysrKysrK//AABEIAZABkAMBIgACEQEDEQH/xAAcAAEAAwADAQEAAAAAAAAAAAAABgcIAwQFAgH/xABIEAACAQIEBAIGBAkLBAMBAAAAAQIDEQQFBiEHEjFBUWETFCIycYEII0KRFTdScnOCobKzFjM1U2KDkqKxwcJDk8PwJGOjNP/EABQBAQAAAAAAAAAAAAAAAAAAAAD/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCjQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP1K7sgPwEjy7Q2qcySeEwVdp9JSpuEX5qU7K3nckWE4L6zr71aVOn+fWh/w5gK6BaceBOq5damFXxqVf9qTEuBOq49KmFfwqVf8AekgKsBYuL4L6zoK9KlTqeUK0P+fKR3MND6py1OWMwVdKPWSpucV5uUbq3ncCOA/WrOzPwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAe7pbSub6qx3qmT0+a3vze1Omn3nLovgrt2dkwPCJbpbh7qPU6VTL6PLSf/Wq+xT3vvFtXmtn7qdu9i7NE8IsjyBLFZoliq+zvNL0cGr+5TfXqt5X6JpIsiMVFcsf/AHyAqXTvAzJsGlVz6rPESvfkjenT+Ds3N79018Cxsn05kuSQ5cpw9Kl4uEEpP86XWXzbPWAAAAAAAAAHkZxpvJc7hy5th6VXwcoJyV/yZdV8miutRcC8mxadTIqs8PK9+Sf1lP4K9pr4tv4FuADJOquH2o9L3qY+i5U1/wBaledPayvJpXh1XvJX7ESNwyipLll/75Fb624Q5Jn0ZYnKUsNXd3eC+qm3b36a93vvG3Vtp9AMzA93VGlc30pj/VM4p8t/cmt4VEvtQl0fbZ2aurpHhAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC1uEnDKWoKkc6zyNsMneEHdOu13fhTT6vu1ZbXYHR4acL8bquSzDML0cLf3re3V8VSTVlHxk9t7JPe2i8nyjAZJgI4DKqUadOPSMV16JuTe8m7K7bbfdnbo0qdKkqVJJRirRikkklsopLZJLaxygAednOb4DI8DLHZrVjTpx6yk/ujFLeTfZJNsovW3GrMMxcsJpdOhS6OtK3pZX2bit1SXXdXfRpp7AXRqLVuRaap82dV402+kN5TfwhFN287WKqz7j278mnsL+viH/46b/5fIpXE16uJruviJOcpO8pSbbk31bk92/icAF7cNOLeaZxqOGT59GDVZtU6kE4uMrNxjJXacXay2um1dtdLtMs8EMCsbxFoSktqUZ1H+rCUYv5SlF/I1MAAPiE41IqcHdNXTXn0aA+ymuJ/FjMtP6glkuRQp/VcvpKlROV5SSnyxSaSSTV2773ta13cpmHjzgvVOIdSql/O0qdT7l6Nv76bAluRce1fk1Dhf18O/8Ax1H+3m+RamntWZFqSnzZNXhUfeG8ZrvvTkk7b9bW8zHJz4avWwtdV8NJwlF3jKLalFro4yW6fmgNuAz1ojjTj8uccJqhOvT6KtG3poW2TktlVXTd2fVtt7F65Rm2AzvArHZVVjVpy6Sj+2LT3i13TSa7oD8znKMBnmXywGa041acusZfNKUWt4tXdmmmvEzpxJ4Y4zScnj8vvVwrfvdZ0b2tGqkt072UlttvZ2vpw4q1KnVpOlVScZK0otJpp7NNPZprawGIQWrxb4ZT0/UlnORRvhm7zgr3oN/602+j7Xs9rMqoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB7Glshxepc9pZTgV7VR7y7Qit5TlutlFN2vvslu0BK+Emgnq7NfW8en6rRft9vSysmqKfhZptrdJpbNprTVClTo0lSpJRjFJRikkklskkuiSVrHS0/k+DyDJ6eV4BWhTjZeMn1lKXi222/NnpgCK671plujct9Yx3t1JX9FRi0pVGu7f2Yp2vKztfZN2R9a91hgtG5K8difaqS9mjSvZ1Jf7RV027bbLq0nlnUGdY/UWZzzPNJuU5v5RXaEV9mK6Jf6u7A7ertV5tq3MPXM3ndK/o6cbqnTTtdQjfa9ldu7dlduyI+AAAAF0fRty+M8xxeZy6whCnF/pG5S+f1cfvL7K44D5Y8v0FCvNWdepOp522pxv5Wp3X53mWOB4usMess0pisa3y8lCo4v+1ytQS83JpLzZwcPswhmuicJi4O96EYy/Opr0c/8ANGRFuPuZLBaCeF716sIfBRfpW/8A80v1jh+j5mfrmipYKXWhWlFfm1LVIt/rSmvkBaBRn0k8v9rCZnCPadKUvhyzpxf31GvmXmQDjhljzLh7VlBXdGUaqX5r5ZP5RnJ/IDLYAAEh0lqzNtJY9YzKZ2T/AJynK7hUS7Sj47uzVmr7PqR4Aa60NrTLtZZd6xgvZqRt6Wk3eVNvz25otp2lZXt0TulKTGWns8x+nc1hmWVzcKkX58sl3hKP2ovuvus0mam0HrHBaxyZY3C+zOO1alfenL/eLs2n33XVNIJDXpU8RRlRrJSjJOMotJqSezi09mmrpozJxa0G9I5p61gU3haz+rf9VLdujJ/BNpvdpNbtNmoTzNQ5NhNQZPUyvMFeFRWfin1jKL7NNJr4AYvB7GqMixWm88qZTjl7VN2T7Ti94zj5NNPy6PdM8cAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaN4EaTWUaf/DuKj9biV7F/sUl7tttnN+097NKHTcpPQmnpan1VRyvfllK9RrtCPtTd+zaTS82jXtGnToUlSpK0Ukkl0SWySXZJIDlOlm2Y4XKMtqZhj5ctOnFyk/Jdl4tuyS7tpHdKE+kDq118XHTGCl7MLTxFr7ye8KT8Uk1JrdXlHugK61zqnF6vz+eY4raPu0qd7qnBe7H4vq33bfRWSjgAAAADmw9GeJrxoUVeUmoxS7t2SS+bOEnfBfJnnGvqLl7tG9aX93ZQt588ofK4GmMjy6nlGTUctou6pU400335Eo3fm7X+Z6AAGf/AKR2autnOHymL2p03UaT71XypPwaVO68peZwfR1zZYbUtbLKkrKtSvFP7U6LukvPklUfwj5EH4iZus81risfD3XUcYfm00qcWviop/M4NEZv+AtW4bMr2UKseb82XsVP8spAbGOnmmBoZnl1TAYn3KsJQl42mnF2fZ2Z3ABiTH4WrgcbPCYhWlTm4SXg4txkvvTOuWHxxyZ5VrypXh7uIiqq27u8Zq/d80W/1kV4AAAAkmhdVYvSGoIZjhd4+7Vp3sqkH70fiuqfZpdVdONgDa2VZhhs2y+GYYGSlTqRUoSXg+z8GujXVNNPod0oX6PurXRxUtL42XszvPD3vtJb1KS8E0nJLZXjLuy+gKo486SWa5As+wkfrcMvbtb26TftX2u3B+0t7JOfXYzmbdr0qdei6NZJxknGSfRqWzi13TTaMha50/LTGqa2VO/LGV6bfWUJe1Tbfd2aT80wI+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC9/o5ZHyYbEZ/WW8mqNN97K06r+Dbpq/wDZZdhFeGmVLJtC4XCNWk6SnNPrzVfrJJ+acrfJIlQHl6lzejkORVs1xNuWlBys3bmfSEL+MpOMV5yRjnMMXWzDH1MbinedScpzfjKTcpP72y+vpF528NklDJqMt603OaT+zStyqS8HKSa84eRnwAAAAAAGhvo8ZH6pp+rnNRb158sNvsUbptPznKSa/sL5UFl2DrZjjqeCwqvOpNQivFyajFfezZOQ5XRyTJqWV4b3aUIwTslflVnJpd27t+bYHoka4iZ3/J7RmJzCLakqbjTa689T2INfByT+EWSUo76R2ff/AM+n6T/++ov8UKSv/wBxtfACjr3PwADW3C/O1n2hsNim/ajD0VS7u+al7Dbfi0oy/WJaUN9HPPlSxlfIKz2mvTU99uaNo1El4uLi9u0GXyBVX0g8jeP0pDNaa9rDT3/MrcsZf5lT+VzOJtbNsBRzTLKuX4n3KsJQlbwmnFtee5jjOcur5PmlXLcWrTpTcJefK2rrya3T7poDoAAAAAO1l2NrZbmFPG4V2nTnGcX4OLUl+1GxtOZtQz7I6Oa4W3LVgpWTvyt7Sg34qSafmmYvNCfR1zr1rIq2T1Xd0Z88F/Yq3ul5KUZN/nIC3ykfpG5Fejh8/ordP0NV+TvOk7eCaqK/9pIu4inE7Ko5voTF4a12qbqRt15qX1kbeb5bfBtAZHAAAAAAAAAAAAAAAAAAAAAAAAAAAAADvZLgpZlnFHAQ61asIL9eSj/udElnCrD+scQ8HB/1vN/gUp/8QNbJWVkfoAGYeO+ZyzDiBPD9qFOFNed16WT+N6jX6qK6Pf11i5Y3WeMxEne+JqW+ClKMV8opI8AAAAABy06U69VU6SblJ2SS3beySS6tsC1Po/ac/CGoZ55iF7GHVoedSomvmlDmbXZyizRRGeHum46V0rSyx+/bmqvbepPeW66pbRT8IokwHFVqwpUnUqtJJXbbSSS3bb7JLuY/1tnr1Jqmvmu/LOfsJ9oR9mmvJ8sY382y/eOOpFkmkJYGi7VMVemlv7it6aXh0aj+v5GZAAAA9jSmdVNPajoZtS/6U02l9qL9mcfnFyXzNiYavSxWHjiMO1KE4qUZLpJSs4yT7pppmIzSnAbUn4X0p+C8Q71MK+XfvTld038rSj5KK8QLPM+fSF056nnFPUGHXs11yVP0kF7Mn8YJLb8h+JoMj+ttPU9T6ZrZVU6yjem/yZx9qnK9tldJPybXcDHgOfF4erhMTLC4hcs4ScZRfWMotpp+aaaOAAAABY/AfM3gNfww76V6c6b8rL0sX8b0rfrFcEg0Di3gdbYPER7Yimn8JSUZfskwNhny0pKzPoAYpzjBSy3N62Bn1pVZ03+pKUX/AKHSJXxToercQsbTXes5f40p/wDIigAAAAAAAAAAAAAAAAAAAAAAAAAAACc8FIc/EzC+XpX91Grb9tiDE84IfjMw3wq/waoGpwABinN5Opm1ab71Jv75SZ0jtZn/AElV/SS/eZ1QAAAFr8BdJvNc+ee4uN6WHfsXSalVauuv5Cal4puDK5yTKsZneaU8sy9c1SpLlit7LxlJpO0Urtvsk2a50tkWG01kVLKcEvZpx3l3nJ7ym/Ntt+Wy6JAeyfjdj9K740at/k5ph4TCytXxN4Qs3eMbfW1E10aTSW6d5JroBSnFbVH8qdXVK1CV6NL6ujZuzjFu9RfnNt38LLsQsAAAABLeGWpv5LatpY2q7UpfV1uvuTavJpb+y1GW275bdyJADcMZKS5o/wDvmfRWfA/Vn4e01+C8TL67DJR36ypvanLzas4v4JvqWYBnnj7pN4DNo6jwitTrvlq2t7NWK2dl2nGN++8ZNvdFRG0NQ5PhtQZLVyrHL2KseV+TVpRkvNSUWvNGQ9Q5Ni8gzmplePVp05WfW0l1jON+qaaa8mB5YAAHdyaThnFGS7VYP7pROkdzKP6VpfpI/vIDa4AAypxpjy8TMXbxpv76NF/7kHJzxt/Gdi/7r+BRIMAAAAAAAAAAAAAAAAAAAAAAAAAAAAnnBD8ZmG+FX+DVIGTzgh+MzDfCr/BqganAAGJsz/pKr+kl+8zqnazP+kqv6SX7zOqAALh4McOpZniI6izyH1MXejTktqsl0qNP7CfRWs35JphLuCehHkOXfhvNIWxFaPsRfWlTdmk01eM5dX4Ky2d0WoAB18ZiaGCws8XipKMIRcpyfSMYpylJ+SSbMla/1RW1dqSeaT2h7tGL+xTjfkTV3u7tvteTtsWRx51wqknpXLJbJp4qS7tWcaN/J2k7d7Ls0UiAAAAAAAABINFajxGlNR081obqLtUgvtwlbnh8bbq/RpPsa3y/G4fMsDDHYKXNCpFShJd1LdfPy7MxQXNwI1usJif5MZpP2Ju+GlJ+7N7ulduyUnul+VdbuSAv0rLjPoX+UmVfhTLo3xNFdEt6tNXbp+Lkt2vmu6tZoAw4C6ONXDmWFqz1Nkcfq5e1iKcV7je8q0V+S+rXZ3fRu1LgDuZR/StL9JH95HTO5lH9K0v0kf3kBtcAAZV42/jOxf8AdfwKJBic8bfxnYv+6/gUSDAAAAAAAAAAAAAAAAAAAAAAAAAAAAJ5wQ/GZhvhV/g1SBk84IfjMw3wq/waoGpwABibM/6Sq/pJfvM6paOpuD+p46inDKaUatGpNyhU54R5FKTfLUjJpppPeyafa72VgaE4PZbkMo47O3HEV1uo2foYPxjFq82vGSt3STSYEJ4V8KqucThnGpIOOH606TupVvByXWNP7m9rbO70HTpwpU1TppJJWSSSSS2SSWySXY5QAIDxW15T0flPoMI08VVTVKOz5F0daS8Fukn1a7pM9LX+t8BozKvT4n260k/Q0V1m13l4QTau/krsy1nucY3Pc1nmeZS5qk3dvsvCMV2SWyXgB061WpWqutWblKTblJu7be7k29223e5wgAAAAAAAAADkpzlTmp03Zp3TV7prdNNdGcYA0/wj17HVeVepY9r1qjFc6/rYqyVaPn0Ul2bvsmkrEMV5PmWLybMoZjl03CpTlzRkv2prumrpp7NNo1Jw91xgdaZX6Sm1CvBfXUb9H+XG+7g30fbo/MJbKMakeWSuns0/PqmiguKvCmpl8551pmDlR61aEU3Kl4yppbun3a6rd9OmgABhw7mUf0rS/SR/eRorXfCLK9RTljsqaw9d7uy+qqPxlFe634rxbabK/wBMcHdSPUsPwxGNKhTmpSqKcJekUZJ8tOMW3d26ySsrt7qzDRoAAyrxt/Gdi/7r+BRIMTnjb+M7F/3X8CiQYAAAAAAAAAAAAAAAAAAAAAAAAAAABPOCH4zMN8Kv8GqQMnnBD8ZmG+FX+DVA1OAAAB5eeZ/lWn8N6xnNaFKPbme8rbtRit5PySbA9Qg3EPiLlmjsO6MGquJa9iin7t+kqrXux726vtZXarzXHGzEYuMsHpSLpxezrzt6R36+jjuofF3fkmU/Xr1cTXlWrycpSbcpSbbk3u3Jvdtvdtgd3Ps6x+oMzlmOazc6ku76RXaMV0jFX2S/1bPLAAAAAAAAAAAAAAAB6OSZvjsjzKOYZXNwqQd01+2Ml0cX0aezPOAGpeHPEnL9X0FhcTalikvapX9mdus6TfVd3F7rzSu58YhpVJ0qqqUm007pptNNbpprdNPuW7ojjXjMvSwWqYutBbKvC3pY9ffTsqnbfZ9W7sDQIPIyHUWT6hw3p8lrwqpdVF+1G/RSg7Si/ikeuAAAGVeNv4zsX/dfwKJBic8bfxnYv+6/gUSDAAAAAAAAAAAAAAAAAAAAAAAAAAAAJ5wQ/GZhvhV/g1SBk44LT5OJmEb8ai++jVS/a0BqsAAebnmBxGZZVPB4SvOhOStGtTtzQs07pPxtZ7p2bs09ylc+4Iahr1HiqGNhiZvdut6SE5frNzu/i18S/ABkTPNAapyK8swwtTlSu500qkEl3lKndR+diLm4yL6l0DprUkXLMcPFTa/nafsVFfvzR95rspJryAyIC3tW8D8zwEXiNNz9Yh/VztGqvg9oz/Y/BMqnFYavhK7w+LhKE4u0ozi4yj5Si0mn8QOuAAAAAAAAAAAAAA58Nh62KrKhh4ylKTtGMU5Sk/BRW7fwLS0lwTzXMlHE6hn6tTe/o1aVZp7q692HXvdqzukBUxJsj0LqjPrPL8JUcWrqc4+jg14qc7KXybZpLTfD7TOm4p4DDxlNL+dq2nUdvtcz2i3/AGUl5ErAoDIeB2oYVFicTi6eGkt06PPOcfmnBJ/Bv4l16fy7E5VlMMFja88ROKalWqW5p3be6u+iaSu27Lds9QAAABlXjb+M7F/3X8CiQYm3GefPxLxbXjTX+GjSX+xCQAAAAAAAAAAAAAAAAAAAAAAAAAAAEo4ZYn1XX+CqPvXjH/uex/yIudjA4meDxsMXS6wnGS+MWpJ/egNtg4cPWp4ihGvRd4yipRa6NSs4teTTRzAdDNM1y/KMN6zmlanRje3NUkopvwV3u/Jbn5lucZZm0OfLK9Kqv/rqQnb48rdn5Mor6R/rK1Nh+dv0fq/sre3Nzz52l0u16O/wRU1GrUoVlVoycZJ3Uotpq3RprdMDbwMs6c4s6ryRqE63rEE94V7zfmlU99eV20vAtrSXGLT+dtUMz/8AiVX/AFjTpPey5atlbx9pJLpdgWYRrV+jMk1bhfR5tT9tK0KsbKpDra0u63bs7rva+5IoSjOPNF3T6Nf6pn2BlHX/AA7zbR1f0lVelw7fsV4p2V27RqR+xLbzTvs27pQo25isNRxeHlh8VGM4SVpRkk4yT6pxezRnjipwtnp7mzfIU5YbrOG7lQv3u95U/N7ro79QKqAAAAAAAAJhoTh/nGsa/Nhl6OgnadeafKul4wXWcrdlsu7V1f3+FvDCrqecc1zlOGFXurdSrtdovrGF7pyW7tZb3a0ZgsJh8DhY4XBQjCEVaMIpJRS7JLoBH9G6HyTSGH5csheo17dadnUl4rmt7MfJWXjd7koB8tqKuwPoFb6t4waeyJuhgH61VXak16NNdpVd1/hT6b2Kk1Fxb1VnTcKVX1em3tCguV7dL1Xed/GzSfh2A0rmWbZdldP0mZ1qdJeNSpGH3czVxleZ4DNcP6xllWnVh05qclJX7ptN2fk9zGGIr1cTWdbESlOUndyk22/Nt7tltfRw9a/lHiYwb9F6Bc63tz88fRtrpe3pbeTYGgwDgxVelhcPLEV3yxhFyk32UU3KT8kk2BkriXifW9fY2qu1eUf+2+T/AIkYOxjcTPF4yeKq7ucnJvzk3Jv72dcAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1dwfzZZtw/w0vtUo+hkvD0Xsx++HI/mTUoP6OefegzCvkFZu1SPpaavtzQ9mokvFxcX8KZfgFXfSAyT8IaQjmVL3sNPmf5lW0JpfrejfwizNptrMcHRzHL6mCxKvCpCUJryknGS+5sx1qTJq+n88rZVi0+alNxu17y6xmvJxaa8mB5QAAm2huI+daRmqNOXpaHehUk7Ldt+jlu6bu29k0290zRukdW5Tq7L/W8pndq3pKcrKpTbvZTjfo7OzV07Oz2dseHq6ezzMNO5pHMcpm4Tj81Jd4Sj3i+6+as0mBs44qtOFWm4VUmmrNNJpp7NNPqmuxGeH2tMFrPJ/WaFo1YWValfeEn3XjB2bT+Ke6ZKwMz8X+Hz0tjvwnlcf/iVZbLd+hk9/Rt/kvdxfxT6JutDaub5bhc4yypl2YR5qdSPLJfHun2admn2aTMkaz03itK6gqZVi9+XenO385CV+Wa+PRrs012A8EAACxOE2gJatzP1zME1hKT9vqvTSVmqUWrbbptrdJpbNpqLaTyDF6nz6nlOC6zftS3tCK3lOXkl97surRrbIsoweRZTTyzLly06cbLpd+MpNWvJu7b7tsDt4ejTwtCNChFRjFKMYxSSio7Riktkkkkkc4IzrvWGB0bkzxuM9qcrqjST3qSXbyirpt9k11bSYdnVWqMq0rlzxubzt2hBbzqNfZhG+73V3slfdoznrniZnOrJyoXdHDvpQg37S2a9LLZzd0nbZLwvuR3Uuocy1NmksxzefNJ7JdIwje6hCP2Yq/xe7bbbb8cAAABpPgDkjy3SEsxqq0sTPmWz9yneEE7+L52vKSKB0xk1fUGf0cpwy9qrNRuvsx6zm/JRUn8jYuX4Sjl+Bp4PDK0KcIwgvCMUopfckB2SE8Yc2jlPD/ESXvVY+hivH0vsy+6HO/kTYoH6RmfKvmdDIqLdqS9JUV9uaptBNeKipP4VAKaAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB6mnc3r5FnlHNcL71Kala9uZL3ot+Di2n5M2HleYYfNMup4/BvmhUipwflKzV12e9muz2MUF7fR+1dz0paWx0t43nh231W8qlJfB3kvjLwQF2lO8fdISx+XrUmAjedFctdK29O7aqeLcW7Pylfoi4jiq0oVqTp1UmmrNNJpp7NNd012AxCCd8VdDVdH5zz4ZN4aq26Ut3yPrKjJ+K7N9VZ7tO0EAAAD3dJakxulc8hmeAe6dpwu7VIv3oSXdPt4NJ9Uaz0/nGEz7J6eaZe7wqRuul12lGSXSSaaa8UYvLd4B6tll+bPTuLl9XXd6V37lRLdLwU0rfGKt1YGhitOOGlVnmmHmeHjethU57WvKn1qxb72S5l+a0t2WWfEoxnHlluns0/PqmgMPgk/ETTr0zq6tlsU1Dm56Ta6wn7UbPva7i34xZwaGyCWpdU0Mq+zOd6j32hG8pvbo7RaV+7QF48CNJxyfT/AOGcXH67Eq8bpXhSW8En1XNtJ+K5fAtI4qVKFCkqVJJRirJLZJLZJLskjlA6Gc5nhMmyupmOYS5adOPNJ/Doku7bsku7aXcyZrXVOM1bnk8yxrsulOF9qcF7sV592+7bfglYnH/VssTmEdNYOXs0rTrWfvTe8YPyinfr1ku6KaAAAAAT3hToWpq/OvS4uLWFpNOrLdc76xoxfi+ra6K+6bVwsbgHo+WXZe9R46NqlZctFNe7T2bnvunNrbySfRlwHFTpwo0lTppJJWSS2SWySS6JI5QOlm2Y4fKctqZhjXanSg5SflHeyXdvol3bSMeahzavnud1c1xXvVZubV2+VP3YpveySSXkkXD9IHV3LCOl8DLraeIav8adJ/H3mvKPmUWAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAO5luOxGW46GNwUuWpTkpRkuqcd0/NeKezWx0wBr7Qmq8Jq/T8Mxw9lNezWp/1c170fNPqn3TXdNKSmReH+r8Vo3PFjcPeVOXs1qf5cfLwkr3T8bro3fVWTZpg87yyGZZbPnp1FeLX3OLXZpppp9GmgOPP8lwGocqnluZxU4TXzi+0ovtJdU/9jLOutG5hozNXhcWuanK7o1kny1Ir92Surq+3mmm9dHmZ9kmX6gy2WXZrBTpy6p9U10lF9U12aAxeCf8ReGeZ6Rm8Xh062FvtVS3p3dlGtFdN2kpLZ7dG7EAAHPha9XB4mOJw7cZwkpRkuqcWpRkn2aaTOAAbM0pnVLUOnaGbUrL0sFJpO/LJezON/KSkvkeuU39HLOZV8oxGT1H/NTVSG+/LVTUkl4JwT+My5AKW+kdkiqYDD55TW8JOlN/2ZXlBvwScZL4yOD6N+Sq2Jz2a8KEP8tSp/4v2lk8ScrWc6GxeD7+ic4/nUbVYr5uCXzODhVlX4H0DhcPL3pU/Sy+NZuok/NKUV+qBLjzNRZvRyLI62a4jeNKm52ulzNL2Ypvo27JebPTKj+kTnLwmnKOU0+tepzS/No2bTXnKUH+qBQOYYyvmGOnjcU+adSTlN+Lk3Jv72dYAAAWDw74ZZlq2pHF4pOjhb71GvaqW6xop9ejXM9l5tWA8nQei8w1nmqw2DXLTi061Zp8tNPsvypNXtG+/eyTZqXIMlwOn8qhluWR5acFsu7b6yk+7b3bP3IsmwGQZZHL8ppqnTj0S6t95Sk95N929z0gBGde6rwuj9PTzCvZzfs0afepN9F+aurfgvFpP1s6zXBZHlk8yzKahTgryb+5Riu7bskl1bMqa91fjNY548diPZhH2aNK+1OPn4yfVvu7LokkHhZjjcRmWNnjcZLnnOTlOT6ty3b8vh0R1AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE14b69xmi8w5XeeGm/raV/l6SnfZTVl5NKz7NQoAbSyXN8FnmWwzHLKiqU5q6ku3jGS6xkujT3TPRMhaK1nmujsf6xl0rwb+soyb5KlvFdpLtJbrzV09KaL1xk+sMJ6TLp8tRL26M7KcPO32o/2lt42ewEmnGNSPLJXT2afn1TRVOt+C+W5o5YvTbWHqPd03f0MvzUt6bv4XXkupbIAxxqLS2daZxHoc5oSp72U7Xpy2v7NRXTdt7J3XdI8M27iKFLE0XRxEYyi1Zxkk0/JxezRX+oODmlM2l6TCwlhp7u9Frld+l6ck0kvCNgKn4D494PiFTo9q1OpTfyXpVf50l95p4rvQPCvL9IZk8zlVlXrJOMJSioRgpbNxim3zNXV2+je25YgHxKMZx5Zbp7NfHqmfNGnTw9GNGkrRilGK8EtkvkkcoAGauP+PliteerXdqNGEUvOV6ja82pxV/JeBpUgOvuGOWayxkcdOpKjWUeVzilJTivdUoNrdbpNNbPe9lYMtHuac0tnWpq/ocmoyqb2lO1qce/tVHaMdt7N3fZM0Fp/g5pTKWqmJhLEz2d60vZVvCnFJNPwlcn+HoUsNRVHDxjGKVlGKSS8klskBVmh+DGXZU1i9RtYip1VNJ+hh06p71GnfrZeT6lrRjGnHlirJbJLy6JI+wAPOzrN8DkeWyzDNKip04Ldvv4RiuspO2yW7PG1rrnJtHYX0mYT5qrXsUINc8vBtfZj/ae2ztd7Ga9aazzXWOYesZlK0I/zdGLfJTT8F3k+8nu/JJJB6HEfX2N1pmHenh4P6qlf5ekqW2c39yWy7twoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAdjBYvEYHFRxODnKE4u8Zwk4yj5prdHXAF26L431IKOE1dDmXT1imlf41aa2dvGNnZdG9y5spzfLs6wqxWVVoVYeMJJ2v2kusX5NJmLDvZZmmPyrE+s5ZVnSn+VTk4vxs2nuvJ7AbVBnfTvHPOsEvR55ShiF+VG1Kp5t8qcX8LL4ljZLxh0fma5a1WVCXhWg1/mjeK+bQFhA6GX5vlmaQ9JltelVXjTqQn8vZbszvgAAAAPPzHOcsyunz5lXpUl41KkIfJczV35AegCvc54w6Py1WpVZ15eFCDf3ynyxa+DZXGoeOedYyLp5HShh1+VK1Sp5NXSivhZ/EC+M4zjLskwjxWbVYUoLvNpX8orrJ+STZTWteN86vNg9Jx5V09YqJXdu9Km9knbZy3s+iZUGZ5njs2xLxWZ1Z1Zv7VSTk/Gyu9l12WyOiB2MZi8RjsQ8RjJynOTvKc5OUpebk22zrgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB+3sevg9U6gwFP0eCxmIhH8mNaol/hTseOAJNHiBq6Hu47EfOo3/qJcQNXT97HYj5VGv9CMgD2MbqnUGPp+ixuMxE4/kyrVHH/C5WPIvc/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf//Z"}};
+
+// ================================================================
+// CORREOS AL CLIENTE (08/12, Bernardo: muestra aprobada a las 18:39, «el resto ok todo»)
+// En «Flujo del cliente», cada correo que Acros manda solo al cliente se puede cambiar: el asunto, el título, el
+// saludo, el texto y el botón. Lo que depende de cada cliente (su nombre, importes, fechas, la lista de documentos,
+// los enlaces) lo pone Acros. Sin cambios sale exactamente el de siempre: cada correo sigue armándose como antes y,
+// solo si hay uno cambiado, se cambian sus textos (aplicar_correos_cliente.py le pone a cada uno su clave y sus datos).
+// Los de entrar en su cuenta no se cambian (por seguridad). Cada correo dice qué datos lleva ({nombre}, {asesor}…)
+// y cuáles no se pueden quitar.
+// ================================================================
+const CC_GRUPOS = [['antes', 'Antes de empezar'], ['pagos', 'Pagos'], ['docs', 'Preguntas y documentos'], ['encargo', 'Durante el encargo'], ['cuenta', 'Su cuenta'], ['otros', 'SimulAcros, invitaciones y boletín']];
+const CC_ET = { asunto: 'Asunto', titulo: 'Título', saludo: 'Saludo', texto: 'Texto', cierre: 'Texto del final', boton: 'Botón' };
+const CC_MAX = { asunto: 150, titulo: 120, saludo: 80, texto: 1500, cierre: 800, boton: 40 };
+const CC_AYUDA = { nombre: 'su nombre', asesor: 'su asesor', importe: 'el importe', fecha: 'la fecha', servicios: 'lo que ha pedido', metodo: 'cómo dijo que pagó', antes: 'el importe de antes', ahora: 'el importe nuevo',
+  numero: 'el número de la factura', plazo: 'el plazo de pago, si lo hay', 'año': 'el año', cuantas: 'cuántas preguntas son', documentos: '«un documento» o «unos documentos»', documento: 'el documento',
+  pendiente: '«algo pendiente» o «3 cosas pendientes»', servicio: 'el servicio', vence: 'cuándo vence', siguiente: 'lo que toca después (lo pone Acros)', devolucion: 'si se le devuelve lo que pagó',
+  como: 'cómo se le ha pagado', codigo: 'el código' };
+const ccB = t => ({ t: String(t == null ? '' : t), h: '<strong>' + ESC_HTML(t) + '</strong>' });   // un dato en negrita
+const ccH = h => ({ t: String(h == null ? '' : h).replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&'), h: String(h == null ? '' : h) });   // un dato ya en HTML
+const CC_PRIV = 'Por tu privacidad, no envíes documentos por correo: súbelos siempre desde tu área.';
+// k: clave · g: grupo · n: nombre en la lista · cuando: cuándo sale · q: la explicación del editor · v: los datos que lleva (con un ejemplo)
+// req: los que no se pueden quitar · d: los textos de siempre · idx: los párrafos del correo que son «Texto» y «Texto del final»
+// (desde, hasta sin incluir; negativos, desde el final; null, hasta el final) · orden: el cuerpo, tras el saludo («~x», lo que pone Acros)
+// fx: lo que pone Acros (etiqueta, explicación, ejemplo) · nota e hilo: los del ejemplo · fijo: no se cambia
+const CC_LISTA = [
+  // ---------- Antes de empezar
+  { k: 'solicitud', g: 'antes', n: 'Hemos recibido tu solicitud de presupuesto', cuando: 'Al pedir presupuesto en Empieza aquí', q: 'Sale al pedir presupuesto en «Empieza aquí», si deja su correo.',
+    v: { nombre: 'Marta', servicios: 'Declaración de la renta' },
+    d: { asunto: 'Hemos recibido tu solicitud de presupuesto', titulo: 'Hemos recibido tu solicitud', saludo: 'Hola:', texto: 'Gracias por confiar en Acros. Hemos recibido tu solicitud de presupuesto para:', boton: 'Completar el cuestionario (1 min)' },
+    idx: { texto: [1, 2] }, orden: ['texto', '~sig'],
+    fx: { sig: ['Lo que ha pedido y lo siguiente', 'Lo pone Acros: lo que ha pedido y, según haya contestado o no las preguntas, cuándo le llamará su asesor. El botón sale solo si le faltan las preguntas.', ['<strong>Declaración de la renta</strong>', 'Tu asesor te llamará en breve. Si quieres que tu presupuesto llegue antes, cuéntanos un poco más de tu caso: son unas pocas preguntas y no te llevará más de un minuto.']] },
+    nota: 'Si no has pedido tú este presupuesto, ignora este correo.' },
+  { k: 'medio_camino', g: 'antes', n: 'Termina tu solicitud de presupuesto en Acros', cuando: 'Si deja las preguntas a medias', q: 'Sale cuando responde las primeras preguntas en la web y le faltan las de su área. Lleva su enlace para entrar.',
+    v: { nombre: 'Marta' },
+    d: { asunto: 'Termina tu solicitud de presupuesto en Acros', titulo: 'Termina tu solicitud', saludo: 'Hola, {nombre}:', texto: 'Gracias por tus respuestas. Para preparar tu presupuesto nos faltan unas pocas preguntas más.\n\nEntra en tu área de cliente con el botón y las tendrás en «Tareas pendientes». Se responden en unos minutos y, en cuanto las termines, tu asesor se pone con tu propuesta.', boton: 'Entrar y terminar mi solicitud' },
+    idx: { texto: [1, 3] }, orden: ['texto'], nota: 'El enlace es personal y sirve durante 7 días. Si no has pedido tú este presupuesto, ignora este correo.' },
+  { k: 'medio_camino_2', g: 'antes', n: 'Termina tu solicitud de presupuesto en Acros (recordatorio)', cuando: 'A los 2, 5 y 10 días, si sigue a medias', q: 'El recordatorio, si sigue sin terminar las preguntas. Lleva su enlace para entrar.',
+    v: { nombre: 'Marta' },
+    d: { asunto: 'Termina tu solicitud de presupuesto en Acros', titulo: 'Termina tu solicitud', saludo: 'Hola, {nombre}:', texto: 'Tu solicitud de presupuesto sigue a medio camino: nos faltan unas pocas preguntas más para prepararlo.\n\nEntra en tu área de cliente con el botón y las tendrás en «Tareas pendientes». Se responden en unos minutos y, en cuanto las termines, tu asesor se pone con tu propuesta.', boton: 'Entrar y terminar mi solicitud' },
+    idx: { texto: [1, 3] }, orden: ['texto'], nota: 'El enlace es personal y sirve durante 7 días. Si no has pedido tú este presupuesto, ignora este correo.' },
+  { k: 'propuesta', g: 'antes', n: 'Tu propuesta de Acros está lista', cuando: 'Al enviarle la propuesta', q: 'Sale al enviarle su propuesta desde el panel.',
+    v: { nombre: 'Marta', asesor: 'Bernardo', importe: { t: 'por 121,00 € (IVA incluido)', h: 'por <strong>121,00 €</strong> (IVA incluido)' } },
+    d: { asunto: 'Tu propuesta de Acros está lista', titulo: 'Tu propuesta está lista', saludo: 'Hola, {nombre}:', texto: '{asesor}, tu asesor de Acros, ha preparado tu propuesta, {importe}. Ábrela para ver qué incluye y, si te encaja, acéptala en un par de clics.', boton: 'Entrar en mi área' },
+    idx: { texto: [1, 2] }, orden: ['texto'], nota: 'La propuesta es válida 15 días: hasta el 23 de diciembre de 2026, incluido. Si tienes cualquier duda, escríbenos a <a href="mailto:hola@acrosfi.es" style="color:#A84C18;">hola@acrosfi.es</a> o llámanos al 668 17 00 20.' },
+  { k: 'propuesta_ampliacion', g: 'antes', n: 'Ampliación de tu encargo de Acros', cuando: 'Al enviarle una ampliación de su encargo', q: 'Sale al enviarle una propuesta que amplía un encargo que ya tiene (solo con lo que se añade).',
+    v: { nombre: 'Marta', asesor: 'Bernardo', fecha: '2 de diciembre de 2026', importe: { t: 'por 60,50 € (IVA incluido)', h: 'por <strong>60,50 €</strong> (IVA incluido)' } },
+    d: { asunto: 'Ampliación de tu encargo de Acros', titulo: 'Ampliación de tu encargo', saludo: 'Hola, {nombre}:', texto: '{asesor}, tu asesor de Acros, ha preparado una ampliación de tu encargo del {fecha} (solo lo que se añade), {importe}. Ábrela para ver qué incluye y, si te encaja, acéptala en un par de clics.', boton: 'Entrar en mi área' },
+    idx: { texto: [1, 2] }, orden: ['texto'], nota: 'La propuesta es válida 15 días: hasta el 23 de diciembre de 2026, incluido. Si tienes cualquier duda, escríbenos a <a href="mailto:hola@acrosfi.es" style="color:#A84C18;">hola@acrosfi.es</a> o llámanos al 668 17 00 20.' },
+  { k: 'propuesta_caduca', g: 'antes', n: 'Tu propuesta de Acros caduca pronto', cuando: '3 días antes de que caduque', q: 'Sale 3 días antes de que caduque su propuesta, si aún no la ha aceptado.',
+    v: { nombre: 'Marta', asesor: 'Bernardo', fecha: '23 de diciembre de 2026' },
+    d: { asunto: 'Tu propuesta de Acros caduca pronto', titulo: 'Tu propuesta caduca pronto', saludo: 'Hola, {nombre}:', texto: 'La propuesta que te preparó {asesor} sigue esperando tu respuesta. Es válida hasta el {fecha}, incluido.\n\nSi te encaja, acéptala desde tu área. Si no, dinos por qué y te preparará otra que sí.', boton: 'Ir a mi área' },
+    idx: { texto: [1, 3] }, orden: ['texto'] },
+  // ---------- Pagos
+  { k: 'pago_recibido', g: 'pagos', n: 'Hemos recibido tu pago', cuando: 'Al confirmarse el pago', q: 'Sale al confirmarse un pago (tarjeta, transferencia, Bizum o cripto).',
+    v: { nombre: 'Marta', importe: ccB('121,00 €'), asesor: 'Bernardo' },
+    d: { asunto: 'Hemos recibido tu pago', titulo: 'Hemos recibido tu pago', saludo: 'Hola, {nombre}:', texto: 'Hemos recibido tu pago de {importe}. Todo en orden.', boton: 'Ir a mi área' },
+    idx: { texto: [1, 2] }, orden: ['texto', '~sig'],
+    fx: { sig: ['Lo siguiente', 'Lo pone Acros según cómo vaya su encargo: completar el alta, ver su informe o esperar a su asesor. Si pagó en cripto, también el recibo de la cadena.', ['Lo siguiente es completar tu alta: son unos minutos y lo tienes en «Tareas pendientes», dentro de tu área.']] } },
+  { k: 'pago_no_llegado', g: 'pagos', n: 'No nos ha llegado tu pago', cuando: 'Si un pago que nos indicó no aparece', q: 'Sale cuando su asesor marca que no encuentra un pago que el cliente dijo haber hecho.',
+    v: { nombre: 'Marta', asesor: 'Bernardo', metodo: 'por Bizum', fecha: '05/12/2026' },
+    d: { asunto: 'No nos ha llegado tu pago', titulo: 'No nos ha llegado tu pago', saludo: 'Hola, {nombre}:', texto: '{asesor}, tu asesor de Acros, no ha encontrado el pago {metodo} que nos indicaste el {fecha}.', cierre: 'Si ya lo hiciste, escríbele desde tu área y lo miráis juntos. Si no, puedes pagar desde allí cuando quieras.', boton: 'Ir a mi área' },
+    idx: { texto: [1, 2], cierre: [-1, null] }, orden: ['texto', '~motivo', 'cierre'],
+    fx: { motivo: ['El motivo', 'Lo que haya escrito su asesor al marcarlo, si escribió algo.', ['<em>No aparece en la cuenta de Acros.</em>']] } },
+  { k: 'importe_corregido', g: 'pagos', n: 'Ha cambiado el importe de tu encargo de Acros', cuando: 'Al corregir el importe de su encargo', q: 'Sale cuando su asesor corrige el importe de un encargo que aún no ha pagado.',
+    v: { nombre: 'Marta', asesor: 'Bernardo', antes: ccB('121,00 €'), ahora: ccB('96,80 €') },
+    d: { asunto: 'Ha cambiado el importe de tu encargo de Acros', titulo: 'Ha cambiado el importe de tu encargo', saludo: 'Hola, {nombre}:', texto: '{asesor}, tu asesor de Acros, ha corregido el importe de tu encargo: antes {antes}, ahora {ahora}.', cierre: 'Antes de pagar, entra en tu área y acepta el nuevo importe. Si algo no te cuadra, escríbele desde allí.', boton: 'Ver el nuevo importe' },
+    idx: { texto: [1, 2], cierre: [-1, null] }, orden: ['texto', '~motivo', 'cierre'],
+    fx: { motivo: ['El motivo', 'Lo que escribe su asesor al corregirlo.', ['<em>Quitamos el informe de 2024, que ya tenías.</em>']] } },
+  { k: 'devolucion', g: 'pagos', n: 'Te hemos devuelto…', cuando: 'Al hacerle una devolución', q: 'Sale al hacerle una devolución.',
+    v: { nombre: 'Marta', asesor: 'Bernardo', importe: ccB('50,00 €') },
+    d: { asunto: 'Te hemos devuelto {importe}', titulo: 'Te hemos devuelto {importe}', saludo: 'Hola, {nombre}:', texto: 'Te hemos devuelto {importe} de tu encargo. Según cómo pagaste, puede tardar unos días en aparecer en tu cuenta.\n\nSi tienes cualquier duda, escribe a {asesor} desde tu área.', boton: 'Ir a mi área' },
+    idx: { texto: [1, 3] }, orden: ['texto'] },
+  { k: 'factura', g: 'pagos', n: 'Tu factura de Acros', cuando: 'Al crearse su factura', q: 'Sale cuando su factura ya está en su área.',
+    v: { nombre: 'Marta', numero: ccB('A-2026-0042'), importe: ccB('121,00 €') },
+    d: { asunto: 'Tu factura de Acros', titulo: 'Tu factura', saludo: 'Hola, {nombre}:', texto: 'Ya tienes en tu área la factura {numero} de tu pago de {importe}.', boton: 'Ir a mi área' },
+    idx: { texto: [1, 2] }, orden: ['texto'] },
+  { k: 'recordar_pago', g: 'pagos', n: 'Falta el pago de tu encargo', cuando: 'Al pulsar «Recordárselo» en un pago pendiente', q: 'Sale cuando su asesor le recuerda el pago desde la ficha (si se cobra antes de empezar).',
+    v: { nombre: 'Marta', asesor: 'Bernardo' },
+    d: { asunto: '{asesor}, tu asesor de Acros, te recuerda el pago de tu encargo', titulo: 'Falta el pago de tu encargo', saludo: 'Hola, {nombre}:', texto: '{asesor} te recuerda que, para empezar a trabajar en tu encargo, falta el pago:', cierre: 'Puedes hacerlo desde tu área de cliente, con el método que prefieras.', boton: 'Entrar en mi área' },
+    idx: { texto: [1, 2], cierre: [-1, null] }, orden: ['texto', '~lista', 'cierre'],
+    fx: { lista: ['Lo que tiene que pagar', 'Los servicios de su encargo.', ['<strong>Declaración de la renta</strong>']] }, nota: CC_PRIV },
+  { k: 'recordar_pago_plazo', g: 'pagos', n: 'Falta el pago de tu encargo (cobro al terminar)', cuando: 'Al pulsar «Recordárselo» si se cobra al terminar', q: 'Sale cuando su asesor le recuerda el pago desde la ficha y el encargo se cobra al terminar.',
+    v: { nombre: 'Marta', asesor: 'Bernardo', plazo: ', con plazo hasta el 31 de diciembre de 2026' },
+    d: { asunto: '{asesor}, tu asesor de Acros, te recuerda el pago de tu encargo', titulo: 'Falta el pago de tu encargo', saludo: 'Hola, {nombre}:', texto: '{asesor} te recuerda que tienes pendiente el pago de tu encargo{plazo}:', cierre: 'Puedes hacerlo desde tu área de cliente, con el método que prefieras.', boton: 'Entrar en mi área' },
+    idx: { texto: [1, 2], cierre: [-1, null] }, orden: ['texto', '~lista', 'cierre'],
+    fx: { lista: ['Lo que tiene que pagar', 'Los servicios de su encargo.', ['<strong>Declaración de la renta</strong>']] }, nota: CC_PRIV },
+  // ---------- Preguntas y documentos
+  { k: 'preguntas', g: 'docs', n: 'Unas preguntas para seguir con tu caso', cuando: 'Al pedirle que responda unas preguntas', q: 'Sale cuando tiene preguntas nuevas que responder en su área.',
+    v: { nombre: 'Marta', asesor: 'Bernardo' },
+    d: { asunto: 'Unas preguntas para seguir con tu caso', titulo: 'Unas preguntas para seguir con tu caso', saludo: 'Hola, {nombre}:', texto: '{asesor} necesita que respondas unas preguntas para seguir con tu caso.', boton: 'Responder ahora' },
+    idx: { texto: [1, 2] }, orden: ['texto', '~cuantas'],
+    fx: { cuantas: ['Cuántas son', 'Lo pone Acros: cuántas preguntas son y dónde se responden.', ['Son 6 preguntas y se responden en unos minutos desde tu área de cliente. Cuanto más sincero seas, más rápido y más barato será tu servicio.']] } },
+  { k: 'preguntas_2', g: 'docs', n: 'Tienes unas preguntas pendientes en Acros', cuando: 'Para recordarle las preguntas', q: 'El recordatorio, si aún no ha respondido las preguntas.',
+    v: { nombre: 'Marta', asesor: 'Bernardo' },
+    d: { asunto: 'Tienes unas preguntas pendientes en Acros', titulo: 'Tienes unas preguntas pendientes', saludo: 'Hola, {nombre}:', texto: 'Te recordamos que {asesor} está esperando tus respuestas para seguir con tu caso.', boton: 'Responder ahora' },
+    idx: { texto: [1, 2] }, orden: ['texto', '~cuantas'],
+    fx: { cuantas: ['Cuántas son', 'Lo pone Acros: cuántas preguntas son y dónde se responden.', ['Son 6 preguntas y se responden en unos minutos desde tu área de cliente. Cuanto más sincero seas, más rápido y más barato será tu servicio.']] } },
+  { k: 'preguntas_anio', g: 'docs', n: 'Tu año en Acros: unas preguntas rápidas', cuando: 'Las preguntas de cada año', q: 'Sale con las preguntas de cada año (las plataformas de otros años ya vienen marcadas).',
+    v: { nombre: 'Marta', asesor: 'Bernardo', 'año': '2026', cuantas: '6' },
+    d: { asunto: 'Tu {año} en Acros: unas preguntas rápidas', titulo: 'Unas preguntas sobre tu {año}', saludo: 'Hola, {nombre}:', texto: '{asesor} te ha preparado unas preguntas sobre tu {año} para tener listos tus impuestos.\n\nYa están marcadas las plataformas que conocemos de otros años: solo tienes que quitar lo que ya no sea así y añadir lo nuevo. Son {cuantas} preguntas y se responden en un par de minutos desde tu área de cliente.', boton: 'Responder ahora' },
+    idx: { texto: [1, 3] }, orden: ['texto'] },
+  { k: 'preguntas_anio_2', g: 'docs', n: 'Tienes pendientes las preguntas de tu año en Acros', cuando: 'Para recordarle las preguntas de cada año', q: 'El recordatorio de las preguntas de cada año.',
+    v: { nombre: 'Marta', asesor: 'Bernardo', 'año': '2026', cuantas: '6' },
+    d: { asunto: 'Tienes pendientes las preguntas de tu {año} en Acros', titulo: 'Tienes pendientes las preguntas de tu {año}', saludo: 'Hola, {nombre}:', texto: '{asesor} te ha preparado unas preguntas sobre tu {año} para tener listos tus impuestos.\n\nYa están marcadas las plataformas que conocemos de otros años: solo tienes que quitar lo que ya no sea así y añadir lo nuevo. Son {cuantas} preguntas y se responden en un par de minutos desde tu área de cliente.', boton: 'Responder ahora' },
+    idx: { texto: [1, 3] }, orden: ['texto'] },
+  { k: 'documentos', g: 'docs', n: 'Tu asesor necesita documentación', cuando: 'Al pedirle documentos', q: 'Sale un rato después de que su asesor le pida documentos (y, si alguno no valía, también dice cuál).',
+    v: { nombre: 'Marta', asesor: 'Bernardo' },
+    d: { asunto: '{asesor}, tu asesor de Acros, necesita documentación', titulo: '{asesor} necesita documentación', saludo: 'Hola, {nombre}:', cierre: 'Súbelos desde tu área de cliente; viajan y se guardan cifrados.', boton: 'Subir documentación' },
+    idx: { cierre: [-1, null] }, orden: ['~lista', 'cierre'],
+    fx: { lista: ['Lo que necesita', 'Lo pone Acros: los documentos que faltan y, si alguno no valía, cuál y por qué.', ['Para seguir con tu encargo, Bernardo necesita estos documentos:', '<strong>Extracto de Binance de 2025<br>Certificado de saldos de Coinbase</strong>']] }, nota: CC_PRIV },
+  { k: 'documentos_rechazados', g: 'docs', n: 'Vuelve a subir un documento', cuando: 'Si algún documento no vale', q: 'Sale cuando su asesor rechaza un documento y no le pide ninguno más.',
+    v: { nombre: 'Marta', asesor: 'Bernardo', documentos: 'un documento' },
+    d: { asunto: '{asesor}, tu asesor de Acros, necesita que vuelvas a subir {documentos}', titulo: 'Vuelve a subir {documentos}', saludo: 'Hola, {nombre}:', cierre: 'Súbelos desde tu área de cliente; viajan y se guardan cifrados.', boton: 'Subir documentación' },
+    idx: { cierre: [-1, null] }, orden: ['~lista', 'cierre'],
+    fx: { lista: ['Cuál y por qué', 'Lo pone Acros: los documentos que no valían y el motivo.', ['Bernardo ha revisado un documento que subiste y necesita que lo vuelvas a subir:', '<strong>Extracto de Binance de 2025</strong><br><em>Falta el mes de diciembre.</em>']] }, nota: CC_PRIV },
+  { k: 'recordar_documento', g: 'docs', n: 'Te falta un documento', cuando: 'Al pulsar «Recordárselo» en un documento pendiente', q: 'Sale cuando su asesor le recuerda un documento desde la ficha.',
+    v: { nombre: 'Marta', asesor: 'Bernardo' },
+    d: { asunto: '{asesor}, tu asesor de Acros, te recuerda un documento', titulo: 'Te falta un documento', saludo: 'Hola, {nombre}:', texto: '{asesor} sigue esperando este documento para avanzar con tu encargo:', cierre: 'Súbelo desde tu área de cliente; viaja y se guarda cifrado.', boton: 'Entrar en mi área' },
+    idx: { texto: [1, 2], cierre: [-1, null] }, orden: ['texto', '~doc', 'cierre'],
+    fx: { doc: ['El documento', 'Su nombre, lo pone Acros.', ['<strong>Extracto de Binance de 2025</strong>']] }, nota: CC_PRIV },
+  { k: 'recordar_documento_rechazado', g: 'docs', n: 'Hay que volver a subir un documento', cuando: 'Al pulsar «Recordárselo» en un documento que no valía', q: 'Sale cuando su asesor le recuerda desde la ficha un documento que rechazó.',
+    v: { nombre: 'Marta', asesor: 'Bernardo', documento: ccB('Extracto de Binance de 2025') },
+    d: { asunto: '{asesor}, tu asesor de Acros, te recuerda un documento', titulo: 'Hay que volver a subir un documento', saludo: 'Hola, {nombre}:', texto: '{asesor} no ha podido dar por bueno este documento: {documento}.', cierre: 'Cuando puedas, súbelo de nuevo desde tu área.', boton: 'Entrar en mi área' },
+    idx: { texto: [1, 2], cierre: [-1, null] }, orden: ['texto', '~motivo', 'cierre'],
+    fx: { motivo: ['El motivo', 'El que puso su asesor al rechazarlo, si puso alguno.', ['Motivo: Falta el mes de diciembre.']] }, nota: CC_PRIV },
+  { k: 'recordar_pendientes', g: 'docs', n: 'Tienes cosas pendientes en tu área', cuando: 'Al recordarle varias cosas a la vez', q: 'Sale cuando su asesor le recuerda desde la ficha varias cosas a la vez (documentos, vistos buenos…).',
+    v: { nombre: 'Marta', asesor: 'Bernardo', pendiente: '2 cosas pendientes' },
+    d: { asunto: '{asesor}, tu asesor de Acros, te recuerda lo que tienes pendiente', titulo: 'Tienes {pendiente} en tu área', saludo: 'Hola, {nombre}:', texto: '{asesor} te recuerda lo que tienes pendiente para avanzar con tu encargo:', boton: 'Entrar en mi área' },
+    idx: { texto: [1, 2] }, orden: ['texto', '~lista'],
+    fx: { lista: ['La lista', 'Lo pone Acros: lo que tiene pendiente y dónde está cada cosa.', ['<ul><li>Subir el extracto de Binance de 2025</li><li>Dar el visto bueno a tu informe «Renta 2025»</li></ul>', 'Lo tienes en tu área: el visto bueno, en «Tus informes»; lo demás, en «Tareas pendientes».']] }, nota: CC_PRIV },
+  // ---------- Durante el encargo
+  { k: 'mensaje_asesor', g: 'encargo', n: 'Tu asesor te ha escrito', cuando: 'Si su asesor le escribe y no lo lee', q: 'Sale cuando su asesor le escribe en el chat del área y no lo lee en un rato. El mensaje no va en el correo.',
+    v: { asesor: 'Bernardo' },
+    d: { asunto: '{asesor}, tu asesor de Acros, te ha escrito', titulo: '{asesor} te ha escrito', saludo: 'Hola:', texto: '{asesor}, tu asesor de Acros, te ha escrito en tu área de cliente. Por tu privacidad, los mensajes no viajan por correo: entra para leerlo y contestarle.', boton: 'Leer el mensaje' },
+    idx: { texto: [1, 2] }, orden: ['texto'] },
+  { k: 'cartera_al_dia', g: 'encargo', n: 'Tu cartera está al día', cuando: 'Al publicar su cartera revisada', q: 'Sale cuando su asesor publica su cartera revisada.',
+    v: { nombre: 'Marta' },
+    d: { asunto: 'Tu cartera está al día', titulo: 'Tu cartera está al día', saludo: 'Hola, {nombre}:', texto: 'Tu asesor ha revisado tus posiciones. Entra en «Mi cartera» para ver tu situación fiscal de este año con los precios más recientes.', boton: 'Ver mi cartera' },
+    idx: { texto: [1, 2] }, orden: ['texto'] },
+  { k: 'plazo', g: 'encargo', n: 'Se acerca un plazo', cuando: 'Antes de que venza un plazo suyo', q: 'Sale antes de que venza el plazo de uno de sus servicios, si le falta algo.',
+    v: { nombre: 'Marta', servicio: ccB('Declaración de la renta 2025'), vence: 'el 30/06/2026 (en 3 días)' },
+    d: { asunto: 'Se acerca un plazo', titulo: 'Se acerca un plazo', saludo: 'Hola, {nombre}:', texto: 'El plazo de {servicio} vence {vence}.', boton: 'Entrar en mi área' },
+    idx: { texto: [1, 2] }, orden: ['texto', '~sig'],
+    fx: { sig: ['Lo que falta', 'Lo pone Acros: si le falta algún documento o tiene un informe por revisar, y dónde lo tiene.', ['Nos faltan 2 documentos tuyos para poder terminarlo a tiempo.', 'Lo tienes todo en «Tareas pendientes», en tu área.']] }, nota: CC_PRIV },
+  { k: 'informe_listo', g: 'encargo', n: 'Tu informe de Acros está listo', cuando: 'Al subirle su informe', q: 'Sale cuando su asesor le sube el informe. El informe no va en el correo.',
+    v: { nombre: 'Marta', asesor: 'Bernardo', siguiente: 'Descárgalo, revísalo y, si todo está bien, dale el visto bueno con un clic. Si algo no te cuadra, cuéntaselo desde ahí mismo.' }, req: ['siguiente'],
+    d: { asunto: 'Tu informe de Acros está listo', titulo: 'Tu informe está listo', saludo: 'Hola, {nombre}:', texto: '{asesor} ha terminado tu informe y ya lo tienes en tu área de cliente. {siguiente}', boton: 'Ver mi informe' },
+    idx: { texto: [1, 2] }, orden: ['texto'], nota: 'Por tu privacidad, el informe no viaja por correo: está guardado en tu área y podrás descargarlo siempre que lo necesites.' },
+  { k: 'informe_corregido', g: 'encargo', n: 'Tu informe corregido de Acros está listo', cuando: 'Al subirle una versión corregida', q: 'Sale cuando su asesor le sube la versión corregida del informe.',
+    v: { nombre: 'Marta', asesor: 'Bernardo', siguiente: 'Descárgalo, revísalo y, si todo está bien, dale el visto bueno con un clic. Si algo no te cuadra, cuéntaselo desde ahí mismo.' }, req: ['siguiente'],
+    d: { asunto: 'Tu informe corregido de Acros está listo', titulo: 'Tu informe corregido está listo', saludo: 'Hola, {nombre}:', texto: '{asesor} ha subido la versión corregida de tu informe. {siguiente}', boton: 'Ver mi informe' },
+    idx: { texto: [1, 2] }, orden: ['texto'], nota: 'Por tu privacidad, el informe no viaja por correo: está guardado en tu área y podrás descargarlo siempre que lo necesites.' },
+  { k: 'recordar_confirmacion', g: 'encargo', n: 'Falta tu confirmación', cuando: 'Al pulsar «Recordárselo» en un servicio terminado', q: 'Sale cuando su asesor le recuerda desde la ficha que confirme un servicio terminado.',
+    v: { nombre: 'Marta', asesor: 'Bernardo', servicio: ccB('Declaración de la renta 2025') },
+    d: { asunto: '{asesor}, tu asesor de Acros, espera tu confirmación', titulo: 'Falta tu confirmación', saludo: 'Hola, {nombre}:', texto: '{asesor} ha dado por terminado este servicio: {servicio}.\n\nEntra en tu área y dinos si está todo bien o si te falta algo.', boton: 'Entrar en mi área' },
+    idx: { texto: [1, 3] }, orden: ['texto'], nota: CC_PRIV },
+  { k: 'alta_no_aprobada', g: 'encargo', n: 'Sobre tu encargo con Acros', cuando: 'Si su alta no se aprueba', q: 'Sale cuando su alta no se aprueba.',
+    v: { nombre: 'Marta', asesor: 'Bernardo', devolucion: 'Te devolvemos lo que pagaste.' }, req: ['devolucion'],
+    d: { asunto: 'Sobre tu encargo con Acros', titulo: 'Sobre tu encargo', saludo: 'Hola, {nombre}:', texto: 'Hemos revisado tu alta y ahora mismo no cumples los requisitos para trabajar con nosotros. {devolucion}\n\nSi crees que se trata de un error o quieres arreglarlo, llama o escribe a {asesor}. Lo tienes todo en tu área.', boton: 'Ir a mi área' },
+    idx: { texto: [1, 3] }, orden: ['texto'] },
+  { k: 'cambio_asesor_si', g: 'encargo', n: 'Tu nuevo asesor de Acros', cuando: 'Al aceptar su cambio de asesor', q: 'Sale al aceptar que cambie de asesor. Debajo va lo que pidió y lo que se le contesta.',
+    v: { nombre: 'Marta', asesor: ccB('Jorge') },
+    d: { asunto: '{asesor} es tu nuevo asesor de Acros', titulo: '{asesor} es tu nuevo asesor', saludo: 'Hola, {nombre}:', texto: 'Hemos atendido tu petición: a partir de ahora te atenderá {asesor}. Tu documentación, tus mensajes y tus informes siguen donde estaban.', boton: 'Ir a mi área' },
+    idx: { texto: [1, 2] }, orden: ['texto'], hilo: [{ quien: 'Marta', fecha: '04/12/2026', texto: 'Preferiría que me llevara Jorge, que ya me ayudó el año pasado.' }, { quien: 'Acros', fecha: '05/12/2026', texto: 'Hecho: desde hoy te atiende Jorge.', propio: true }] },
+  { k: 'cambio_asesor_no', g: 'encargo', n: 'Sobre tu cambio de asesor en Acros', cuando: 'Si no se puede cambiar de asesor', q: 'Sale si no se puede hacer el cambio de asesor que pidió. Debajo va lo que pidió y lo que se le contesta.',
+    v: { nombre: 'Marta', asesor: ccB('Bernardo') },
+    d: { asunto: 'Sobre tu cambio de asesor en Acros', titulo: 'Sobre tu cambio de asesor', saludo: 'Hola, {nombre}:', texto: 'Por ahora no hemos podido hacer el cambio que pediste y seguirá atendiéndote {asesor}.' },
+    idx: { texto: [1, 2] }, orden: ['texto'], nota: 'Si quieres comentarlo, escríbenos desde tu área o llámanos al 668 17 00 20.',
+    hilo: [{ quien: 'Marta', fecha: '04/12/2026', texto: 'Preferiría que me llevara Jorge.' }, { quien: 'Acros', fecha: '05/12/2026', texto: 'Ahora mismo Jorge no puede llevar más casos; en cuanto pueda, te avisamos.', propio: true }] },
+  { k: 'valoracion', g: 'encargo', n: '¿Qué tal con tu asesor?', cuando: 'Unos días después de terminar, para valorar', q: 'Sale unos días después de terminar su encargo, una sola vez.',
+    v: { nombre: 'Marta', asesor: 'Bernardo' },
+    d: { asunto: '¿Qué tal con {asesor}?', titulo: '¿Qué tal con {asesor}?', saludo: 'Hola, {nombre}:', texto: 'Hace unos días terminamos tu encargo. Si tienes un minuto, nos ayudaría mucho saber qué tal te ha atendido {asesor}: son tres preguntas de estrellas.', boton: 'Valorar en un minuto' },
+    idx: { texto: [1, 2] }, orden: ['texto'], nota: 'Es el único recordatorio que te enviaremos.' },
+  // ---------- Su cuenta (no se cambian)
+  { k: 'acceso', g: 'cuenta', fijo: true, n: 'Tu enlace para entrar en Acros', cuando: 'Al pedir entrar en su área', q: 'Lleva el enlace para entrar en su área. Por seguridad, no se cambia.',
+    v: { nombre: 'Marta' },
+    d: { asunto: 'Tu enlace para entrar en Acros', titulo: 'Entra en tu área', saludo: 'Hola, {nombre}:', texto: 'Aquí tienes tu enlace para entrar en tu área de cliente de Acros. Es personal, sirve una sola vez y caduca en 15 minutos.', boton: 'Entra en tu área' },
+    idx: { texto: [1, 2] }, orden: ['texto'], nota: 'Si no lo has pedido tú, no tienes que hacer nada: sin este correo nadie puede entrar en tu área.' },
+  { k: 'codigo_invitaciones', g: 'cuenta', fijo: true, n: 'Tu código para entrar en Acros', cuando: 'Al entrar a ver sus invitaciones', q: 'Lleva el código para ver sus invitaciones. Por seguridad, no se cambia.',
+    v: { nombre: 'Marta', codigo: { t: '482913', h: '<strong style="font-size:20px;letter-spacing:3px">482913</strong>' } },
+    d: { asunto: 'Tu código para entrar en Acros: {codigo}', titulo: 'Tu código para entrar', saludo: 'Hola, {nombre}:', texto: 'Tu código para ver tus invitaciones en Acros es {codigo}. Vale 15 minutos.' },
+    idx: { texto: [1, 2] }, orden: ['texto'], nota: 'Si no lo has pedido tú, ignora este correo.' },
+  // ---------- SimulAcros, invitaciones y boletín
+  { k: 'simulacros_cartera', g: 'otros', n: 'Tu cartera está guardada en SimulAcros', cuando: 'Al guardar su cartera en SimulAcros', q: 'Sale cuando deja su correo en SimulAcros para guardar su cartera.',
+    v: {},
+    d: { asunto: 'Tu cartera está guardada en SimulAcros', titulo: 'Tu cartera está guardada', saludo: 'Hola:', texto: 'Ya puedes ver los escenarios de tu cartera en SimulAcros, el simulador fiscal de Acros. La hemos guardado para que vuelvas cuando quieras sin subir nada otra vez.\n\nTe avisaremos antes del 31 de diciembre y cada vez que haya novedades o maneras de optimizar tu resultado fiscal.', cierre: 'Recuerda que el resultado es orientativo: está calculado con tus datos sin revisar.', boton: 'Volver a mi cartera' },
+    idx: { texto: [1, 3], cierre: [-1, null] }, orden: ['texto', '~asesor', 'cierre'],
+    fx: { asesor: ['Lo del asesor', 'Lo pone Acros: si pidió que un asesor revise su cartera, o cómo pedirlo.', ['Si algo no te cuadra, puedes pedir que un asesor revise tu cartera desde el mismo simulador.']] },
+    nota: 'Si no quieres recibir más correos del simulador, date de baja aquí: https://acrosfi.es/simulador?baja=…' },
+  { k: 'invitaciones_disponibles', g: 'otros', n: 'Ya puedes pedir el pago de tus invitaciones', cuando: 'Cuando tiene invitaciones para cobrar', q: 'Sale cuando tiene dinero de sus invitaciones disponible para pedir.',
+    v: { nombre: 'Marta', importe: ccB('30,00 €') },
+    d: { asunto: 'Ya puedes pedir el pago de tus invitaciones', titulo: 'Ya puedes pedir el pago de tus invitaciones', saludo: 'Hola, {nombre}:', texto: 'Tienes {importe} de tus invitaciones disponibles para pedir: como saldo para tu próximo servicio, por transferencia, por Bizum o en bitcoin.', boton: 'Pedir el pago' },
+    idx: { texto: [1, 2] }, orden: ['texto'] },
+  { k: 'invitaciones_pagadas', g: 'otros', n: 'Te hemos pagado tus invitaciones', cuando: 'Al pagarle sus invitaciones', q: 'Sale cuando se le paga lo de sus invitaciones.',
+    v: { nombre: 'Marta', importe: ccB('30,00 €'), como: 'por Bizum al 600 000 000' },
+    d: { asunto: 'Te hemos pagado tus invitaciones', titulo: 'Te hemos pagado tus invitaciones', saludo: 'Hola, {nombre}:', texto: 'Te hemos enviado {importe} {como}. Gracias por recomendarnos.', boton: 'Ver mis invitaciones' },
+    idx: { texto: [1, 2] }, orden: ['texto'] },
+  { k: 'boletin_confirmar', g: 'otros', n: 'Confirma tu correo para recibir el boletín de Acros', cuando: 'Al apuntarse al boletín', q: 'Sale al apuntarse al boletín. Lo de contribuir a las estadísticas, debajo, no se cambia.',
+    v: {},
+    d: { asunto: 'Confirma tu correo para recibir el boletín de Acros', titulo: 'Confirma tu correo', saludo: 'Hola:', texto: 'Para recibir el boletín de Acros, un correo al mes con lo nuevo del blog, confirma que este correo es tuyo.', boton: 'Confirmar' },
+    idx: { texto: [1, 2] }, orden: ['texto'], nota: 'Si además quieres contribuir a las estadísticas de Acros, contaremos si abres los boletines y qué enlaces tocas, para saber qué interesa más. Es opcional: <a href="#" style="color:#B9541B; font-weight:bold;">Confirmar y contribuir a las estadísticas de Acros</a>.' },
+  { k: 'boletin_bienvenida', g: 'otros', n: 'Ya recibirás el boletín de Acros', cuando: 'Al confirmar su correo del boletín', q: 'Sale al confirmar su correo. Lo de contribuir a las estadísticas, debajo, no se cambia.',
+    v: { nombre: 'Marta' },
+    d: { asunto: 'Ya recibirás el boletín de Acros', titulo: 'Ya recibirás el boletín de Acros', saludo: 'Hola, {nombre}:', texto: 'Desde ahora te llegará el boletín de Acros: un correo al mes con lo nuevo del blog. Puedes dejar de recibirlo cuando quieras, desde tu área o con el enlace de cada correo.', boton: 'Ver el blog' },
+    idx: { texto: [1, 2] }, orden: ['texto'], nota: '¿Quieres contribuir a las estadísticas de Acros? Contaremos si abres los boletines y qué enlaces tocas, para saber qué interesa más. Es opcional: <a href="#" style="color:#B9541B; font-weight:bold;">Contribuir a las estadísticas de Acros</a>.' },
+];
+const CC = Object.fromEntries(CC_LISTA.map(x => [x.k, x]));
+let ccHechos = new Map();   // clave -> textos cambiados (lo que se usa al enviar)
+
+// ---------- Rellenar los datos
+const CC_VAR = /\{([a-zñ_]+)\}/g;
+function ccValor(v, k) { const x = v ? v[k] : undefined; if (x == null) return null; if (typeof x === 'object') return String(x.t || '').trim() ? x : null; const s = String(x).trim(); return s || null; }
+function ccRellenar(tpl, v, html) {
+  let s = String(tpl == null ? '' : tpl);
+  if (!ccValor(v, 'nombre')) s = s.replace(/,\s*\{nombre\}/g, '');   // «Hola, {nombre}:» sin nombre: «Hola:»
+  if (!ccValor(v, 'asesor')) s = s.replace(/\{asesor\},\s*tu asesor de Acros,?/g, 'tu asesor de Acros').replace(/\{asesor\}/g, 'tu asesor');
+  if (html) s = ESC_HTML(s);
+  s = s.replace(CC_VAR, (m, k) => {
+    if (!v || !Object.prototype.hasOwnProperty.call(v, k)) return m;
+    const x = ccValor(v, k); if (!x) return '';
+    if (typeof x === 'object') return html ? String(x.h || ESC_HTML(x.t)) : String(x.t);
+    return html ? ESC_HTML(x) : x;
+  });
+  s = s.replace(/(^|[.!?¿¡]\s+)tu asesor/g, (m, a) => a + 'Tu asesor');   // al empezar una frase
+  return s.replace(/[ \t]{2,}/g, ' ').replace(/ +([.,:;])/g, '$1').trim();
+}
+function ccParrafos(tpl, v) {
+  return String(tpl == null ? '' : tpl).replace(/\r/g, '').split(/\n[ \t]*\n+/)
+    .map(p => p.split('\n').map(l => ccRellenar(l, v, true)).filter(Boolean).join('<br>')).filter(Boolean);
+}
+// El correo con los textos cambiados (o null si algo no encaja: entonces sale el de siempre)
+function ccAplicar(def, d, o, v) {
+  const par = (o.parrafos || []).slice(), n = par.length;
+  const tramo = r => { if (!r) return null; const a = r[0] < 0 ? n + r[0] : r[0], b = r[1] == null ? n : (r[1] < 0 ? n + r[1] : r[1]); return a >= 1 && b > a && b <= n ? [a, b] : null; };
+  const cambios = [];
+  for (const c of ['texto', 'cierre']) {
+    if (!def.idx[c] || d[c] == null) continue;
+    const t = tramo(def.idx[c]); if (!t) return null;
+    cambios.push([t[0], t[1], ccParrafos(d[c], v)]);
+  }
+  cambios.sort((x, y) => y[0] - x[0]);
+  for (let i = 1; i < cambios.length; i++) if (cambios[i][1] > cambios[i - 1][0]) return null;
+  for (const [a, b, nuevos] of cambios) par.splice(a, b - a, ...nuevos);
+  if (par.length && d.saludo) par[0] = ccRellenar(d.saludo, v, true);
+  return { asunto: ccRellenar(d.asunto, v, false), titulo: ccRellenar(d.titulo, v, false), parrafos: par,
+    boton: o.boton ? { texto: (d.boton && ccRellenar(d.boton, v, false)) || o.boton.texto, url: o.boton.url } : o.boton, nota: o.nota, hilo: o.hilo };
+}
+// Todos los correos pasan por aquí: los que llevan «cli» (clave y datos) salen con sus textos cambiados, si los hay
+function plantillaCorreo(o) {
+  o = o || {};
+  if (o.cli) {
+    const [k, v] = o.cli, def = CC[k], d = def && !def.fijo ? ccHechos.get(k) : null;
+    if (d) {
+      try { const p = ccAplicar(def, d, o, v || {}); if (p) { const r = plantillaCorreoBase(p); r.asunto = p.asunto; return r; } }
+      catch (e) { console.error('Correo al cliente cambiado (' + k + '):', e.message); }
+    }
+  }
+  return plantillaCorreoBase(o);
+}
+// El correo de ejemplo (con un cliente inventado) para la vista previa y para «Mandarme una prueba»
+function ccEjemplo(def, d) {
+  const f = d || def.d, v = def.v;
+  const par = [ccRellenar(f.saludo, v, true)];
+  for (const p of def.orden) { if (p[0] === '~') par.push(...def.fx[p.slice(1)][2]); else par.push(...ccParrafos(f[p], v)); }
+  const r = plantillaCorreoBase({ titulo: ccRellenar(f.titulo, v, false), parrafos: par.filter(Boolean), boton: def.d.boton != null ? { texto: ccRellenar(f.boton, v, false), url: (SITE_URL || 'https://acrosfi.es') + '/area?login=1' } : null, nota: def.nota || null, hilo: def.hilo || null });
+  r.asunto = ccRellenar(f.asunto, v, false);
+  return r;
+}
+
+// ---------- Guardado
+async function ccPreparar() {
+  await pool.query('CREATE TABLE IF NOT EXISTS correos_cliente (`clave` VARCHAR(40) NOT NULL PRIMARY KEY, `datos` MEDIUMTEXT NULL, `version` INT NOT NULL DEFAULT 0, `guardado_por` VARCHAR(120) NULL, `guardado_en` DATETIME NULL) DEFAULT CHARSET=utf8mb4');
+  await pool.query('CREATE TABLE IF NOT EXISTS correos_cliente_historial (`id` INT AUTO_INCREMENT PRIMARY KEY, `clave` VARCHAR(40) NOT NULL, `datos` MEDIUMTEXT NULL, `version` INT NOT NULL, `guardado_por` VARCHAR(120) NULL, `guardado_en` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY (`clave`)) DEFAULT CHARSET=utf8mb4');
+}
+let ccListo = null;
+const ccAsegurar = () => (ccListo = ccListo || ccPreparar().catch(e => { ccListo = null; throw e; }));
+async function ccCargar() {
+  try {
+    await ccAsegurar();
+    const [f] = await pool.query('SELECT clave, datos FROM correos_cliente WHERE datos IS NOT NULL');
+    const m = new Map();
+    for (const r of f) { const def = CC[r.clave]; if (!def || def.fijo) continue; try { m.set(r.clave, JSON.parse(r.datos)); } catch (e) {} }
+    ccHechos = m;
+  } catch (e) { console.error('Correos al cliente (cargar):', e.message); }
+}
+setTimeout(ccCargar, 3000);
+setInterval(ccCargar, 60000).unref();   // por si hay más de un servidor
+const ccCamposDe = def => ['asunto', 'titulo', 'saludo'].concat(def.idx.texto ? ['texto'] : [], def.idx.cierre ? ['cierre'] : [], def.d.boton != null ? ['boton'] : []);
+function ccValidar(def, b) {
+  const out = {}, errores = [];
+  for (const c of ccCamposDe(def)) {
+    let t = String(b && b[c] != null ? b[c] : '').replace(/\r/g, '').trim();
+    if (c !== 'texto' && c !== 'cierre') t = t.replace(/\s+/g, ' ');
+    if (!t) { errores.push('Falta ' + (c === 'cierre' ? 'el texto del final' : 'el ' + CC_ET[c].toLowerCase()) + '.'); continue; }
+    if (t.length > CC_MAX[c]) { errores.push(CC_ET[c] + ': como mucho ' + CC_MAX[c] + ' caracteres.'); continue; }
+    const malas = [...t.matchAll(CC_VAR)].map(m => m[1]).filter(k => !Object.prototype.hasOwnProperty.call(def.v, k));
+    if (malas.length) { errores.push(CC_ET[c] + ': {' + malas[0] + '} no existe en este correo.'); continue; }
+    out[c] = t;
+  }
+  for (const r of def.req || []) if (!errores.length && !ccCamposDe(def).some(c => String(out[c] || '').includes('{' + r + '}'))) errores.push('Falta {' + r + '} (' + CC_AYUDA[r] + '): sin él, el cliente no sabría lo que le toca.');
+  return errores.length ? { error: errores.join(' ') } : { datos: out };
+}
+const ccPuede = req => !!req.asesor.esAdmin || tieneRol(req, 'jefe');
+const CC_RUTA = '/api/admin/correos-cliente/:k([a-z0-9_]{1,40})';
+
+app.get('/api/admin/correos-cliente', requiereSesionAsesor, async (req, res) => {
+  try {
+    await ccAsegurar();
+    const [f] = await pool.query('SELECT clave, datos IS NOT NULL AS cambiado, version, guardado_por, guardado_en FROM correos_cliente');
+    const m = new Map(f.map(r => [r.clave, r]));
+    res.json({ puede: ccPuede(req), grupos: CC_GRUPOS, correos: CC_LISTA.map(x => { const r = m.get(x.k), cambiado = !!(r && Number(r.cambiado));
+      return { k: x.k, g: x.g, n: x.n, cuando: x.cuando, estado: x.fijo ? 'fijo' : cambiado ? 'cambiado' : 'igual', version: r ? r.version : 0, por: cambiado ? r.guardado_por : null, en: cambiado ? r.guardado_en : null }; }) });
+  } catch (e) { console.error('Correos al cliente (lista):', e.message); res.status(500).json({ error: 'No se ha podido cargar' }); }
+});
+app.get(CC_RUTA, requiereSesionAsesor, async (req, res) => {
+  const def = CC[req.params.k]; if (!def) return res.status(404).json({ error: 'No existe ese correo' });
+  try {
+    await ccAsegurar();
+    const [[r]] = await pool.query('SELECT datos, version, guardado_por, guardado_en FROM correos_cliente WHERE clave = ?', [def.k]);
+    let actual = null; try { actual = r && r.datos ? JSON.parse(r.datos) : null; } catch (e) {}
+    res.json({ k: def.k, g: def.g, n: def.n, q: def.q, fijo: !!def.fijo, puede: ccPuede(req) && !def.fijo, campos: ccCamposDe(def), d: def.d, actual: def.fijo ? null : actual,
+      version: r ? r.version : 0, por: actual ? r.guardado_por : null, en: actual ? r.guardado_en : null,
+      vars: Object.keys(def.v).map(k => ({ k, ayuda: CC_AYUDA[k] || '', ej: typeof def.v[k] === 'object' ? def.v[k].t : String(def.v[k]), obligatorio: (def.req || []).includes(k) })),
+      orden: def.orden, fx: Object.fromEntries(Object.entries(def.fx || {}).map(([k, x]) => [k, { et: x[0], ayuda: x[1] }])) });
+  } catch (e) { console.error('Correos al cliente (uno):', e.message); res.status(500).json({ error: 'No se ha podido cargar' }); }
+});
+// Vista previa con un cliente de ejemplo: con los textos que se están escribiendo (o los de siempre si datos es null)
+app.post(CC_RUTA + '/previa', requiereSesionAsesor, (req, res) => {
+  const def = CC[req.params.k]; if (!def) return res.status(404).json({ error: 'No existe ese correo' });
+  const b = (req.body || {}).datos;
+  let d = null;
+  if (b && !def.fijo) { const v = ccValidar(def, b); if (v.error) { d = {}; for (const c of ccCamposDe(def)) d[c] = String(b[c] == null ? '' : b[c]); } else d = v.datos; }
+  const r = ccEjemplo(def, d);
+  res.json({ asunto: r.asunto, html: r.html });
+});
+async function ccGuardar(req, res, datos) {
+  const def = CC[req.params.k]; if (!def) return res.status(404).json({ error: 'No existe ese correo' });
+  if (!ccPuede(req)) return res.status(403).json({ error: 'Los correos al cliente los cambia un administrador o un jefe' });
+  if (def.fijo) return res.status(400).json({ error: 'Este correo no se cambia: lleva el enlace o el código para entrar en su cuenta.' });
+  let limpio = null;
+  if (datos !== null) { const v = ccValidar(def, datos); if (v.error) return res.status(400).json({ error: v.error }); limpio = v.datos; }
+  const base = Number((req.body || {}).version_base);
+  await ccAsegurar();
+  const conn = await pool.getConnection();
+  let nueva;
+  try {
+    await conn.beginTransaction();
+    const [[f]] = await conn.query('SELECT version, datos IS NOT NULL AS cambiado FROM correos_cliente WHERE clave = ? FOR UPDATE', [def.k]);
+    const actual = f ? f.version : 0;
+    if (!Number.isInteger(base) || base !== actual) { await conn.rollback(); return res.status(409).json({ error: 'Alguien lo ha cambiado mientras lo editabas. Recarga para ver cómo está ahora.', version: actual }); }
+    if (limpio === null && !(f && Number(f.cambiado))) { await conn.rollback(); return res.json({ ok: true, version: actual, estado: 'igual' }); }
+    nueva = actual + 1;
+    await conn.query('INSERT INTO correos_cliente (clave, datos, version, guardado_por, guardado_en) VALUES (?, ?, ?, ?, NOW()) ON DUPLICATE KEY UPDATE datos = VALUES(datos), version = VALUES(version), guardado_por = VALUES(guardado_por), guardado_en = VALUES(guardado_en)',
+      [def.k, limpio ? JSON.stringify(limpio) : null, nueva, req.asesor.nombre]);
+    await conn.query('INSERT INTO correos_cliente_historial (clave, datos, version, guardado_por) VALUES (?, ?, ?, ?)', [def.k, limpio ? JSON.stringify(limpio) : null, nueva, req.asesor.nombre]);
+    await conn.commit();
+  } catch (e) { try { await conn.rollback(); } catch (x) {} console.error('Correos al cliente (guardar):', e.message); return res.status(500).json({ error: 'No se ha podido guardar' }); }
+  finally { conn.release(); }
+  await ccCargar();
+  anotarRegistro({ actor_tipo: 'asesor', actor_id: req.asesor.id, actor_nombre: req.asesor.nombre, tipo: 'cambio', accion: limpio ? 'Correo al cliente cambiado: «' + def.n + '»' : 'Correo al cliente, el de siempre otra vez: «' + def.n + '»' });
+  res.json({ ok: true, version: nueva, estado: limpio ? 'cambiado' : 'igual', por: limpio ? req.asesor.nombre : null });
+}
+app.put(CC_RUTA, requiereSesionAsesor, (req, res) => ccGuardar(req, res, (req.body || {}).datos || {}));
+app.post(CC_RUTA + '/volver', requiereSesionAsesor, (req, res) => ccGuardar(req, res, null));   // «Volver al de siempre»
+app.post(CC_RUTA + '/prueba', requiereSesionAsesor, async (req, res) => {
+  const def = CC[req.params.k]; if (!def) return res.status(404).json({ error: 'No existe ese correo' });
+  if (!brevoActivo()) return res.status(409).json({ error: 'El envío de correos no está activo' });
+  const b = (req.body || {}).datos;
+  let d = null;
+  if (b && !def.fijo) { const v = ccValidar(def, b); if (v.error) return res.status(400).json({ error: v.error }); d = v.datos; }
+  const r = ccEjemplo(def, d);
+  try { await enviarCorreo(req.asesor.correo, '[Prueba] ' + r.asunto, r.html, r.texto); res.json({ ok: true, enviado_a: req.asesor.correo }); }
+  catch (e) { console.error('Correos al cliente (prueba):', e.message); res.status(500).json({ error: 'No se ha podido enviar' }); }
+});
 
 app.use((req, res, next) => {
   if (pideHTML(req) && !String(req.path).startsWith('/api/')) return res.status(404).type('html').send(paginaError(req, '404'));

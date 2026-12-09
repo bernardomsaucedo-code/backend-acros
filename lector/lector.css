@@ -1,0 +1,337 @@
+
+/* =====================================================================
+   LECTOR DE INFORMES (acrosfi.es/lector). La página de la muestra de Acros 11 (cerrada el 08/12/2026), tal cual:
+   hermana de SimulAcros, mismo ancho, todo sobre el fondo y sin recuadros, esquinas de 8 px; sin cabecera (el logo y
+   el nombre van sobre la página; en medio, el lector y SimulAcros; a la derecha, «Hablar con un asesor»).
+   Lleva sus colores y sus letras (las de acros_marca.css) para verse igual en acrosfi.es y dentro del panel
+   («Para la renta»), donde no está la hoja de marca. Las letras las sirve Acros: ningún tercero recibe la IP.
+   ===================================================================== */
+@font-face { font-family: 'IBM Plex Sans'; font-style: normal; font-weight: 400; font-display: swap; src: url('/lector/fuentes/ibm-plex-sans-latin-400-normal.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Sans'; font-style: normal; font-weight: 500; font-display: swap; src: url('/lector/fuentes/ibm-plex-sans-latin-500-normal.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Sans'; font-style: normal; font-weight: 600; font-display: swap; src: url('/lector/fuentes/ibm-plex-sans-latin-600-normal.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Sans'; font-style: normal; font-weight: 700; font-display: swap; src: url('/lector/fuentes/ibm-plex-sans-latin-700-normal.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Serif'; font-style: normal; font-weight: 500; font-display: swap; src: url('/lector/fuentes/ibm-plex-serif-latin-500-normal.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Serif'; font-style: normal; font-weight: 600; font-display: swap; src: url('/lector/fuentes/ibm-plex-serif-latin-600-normal.woff2') format('woff2'); }
+:root {
+  color-scheme: light;
+  --fondo: #FBF8F2; --panel: #FFFFFF; --tinta: #335C47; --suave: #423F3A; --acento: #A84C18; --verde: #2E7A4E;
+  --linea: #E6DCCD; --circulo: #F1E6D8; --logo: #D2601F; --barra: linear-gradient(90deg, #D2601F, #BD561B 50%, #A84C18);
+  --cabecera-fondo: #F2EBDF; --titular: #23402F;
+  --boton-primario-fondo: #335C47; --boton-primario-texto: #FBF8F2; --boton-primario-hover: #2A4D3B;
+  --asesor: #BD561B; --asesor-hover: #A84C18;
+  --franja-fondo: #FFF4E0; --franja-linea: #EAD7B0; --franja-texto: #5C3D00;
+  --ok-fondo: #E7F0EA; --ok-texto: #23402F; --ambar: #8A5A00;
+  --barra-pos: #9CC3A9; --barra-neg: #E2B49A; --velo: rgba(35, 64, 47, .32);
+  --f-display: 'IBM Plex Serif', Georgia, 'Times New Roman', serif;
+  --f-cuerpo: 'IBM Plex Sans', -apple-system, 'Segoe UI', system-ui, sans-serif;
+  --radio: 8px;
+}
+/* Oscuro de Acros: el grafito (gris cálido). Con el interruptor de la web, html[data-tema="oscuro"]; si no, el del dispositivo. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):not([data-tema]) {
+    color-scheme: dark;
+    --fondo: #2B2E2F; --panel: #35393A; --tinta: #E9E4DA; --suave: #C2BBAF; --acento: #D08A6A; --verde: #E9E4DA;
+    --linea: #4A4F50; --circulo: #3D4243; --logo: #E07434; --cabecera-fondo: #303334; --titular: #E9E4DA;
+    --boton-primario-fondo: #E3D9CA; --boton-primario-texto: #2B2E2F; --boton-primario-hover: #F1E9DC;
+    --franja-fondo: #3A2E12; --franja-linea: #5A4A22; --franja-texto: #F3D9A0;
+    --ok-fondo: #3D4243; --ok-texto: #E9E4DA; --ambar: #E5B85C;
+    --barra-pos: #8A857B; --barra-neg: #9A6A52; --velo: rgba(0, 0, 0, .5);
+  }
+}
+:root[data-theme="dark"]:not([data-tema]), :root[data-tema="oscuro"] {
+  color-scheme: dark;
+  --fondo: #2B2E2F; --panel: #35393A; --tinta: #E9E4DA; --suave: #C2BBAF; --acento: #D08A6A; --verde: #E9E4DA;
+  --linea: #4A4F50; --circulo: #3D4243; --logo: #E07434; --cabecera-fondo: #303334; --titular: #E9E4DA;
+  --boton-primario-fondo: #E3D9CA; --boton-primario-texto: #2B2E2F; --boton-primario-hover: #F1E9DC;
+  --franja-fondo: #3A2E12; --franja-linea: #5A4A22; --franja-texto: #F3D9A0;
+  --ok-fondo: #3D4243; --ok-texto: #E9E4DA; --ambar: #E5B85C;
+  --barra-pos: #8A857B; --barra-neg: #9A6A52; --velo: rgba(0, 0, 0, .5);
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { background: var(--fondo); color: var(--suave); font: 400 16px/1.55 var(--f-cuerpo); -webkit-text-size-adjust: 100%; }
+a { color: var(--acento); }
+button, select, input { font: inherit; color: inherit; }
+[hidden] { display: none !important; }
+:focus-visible { outline: 2px solid var(--acento); outline-offset: 2px; border-radius: 4px; }
+.lc-oculto { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* ---------- Arriba no hay cabecera: el logo y el nombre van sobre la página; en medio, las dos herramientas
+   (el lector y SimulAcros, con la raya bajo la que se está viendo); a la derecha, «Hablar con un asesor».
+   No se queda fija al bajar: todo el alto de la pantalla es para el informe. ---------- */
+.lc-cab-in { max-width: 1200px; margin: 0 auto; padding: 20px 24px 0; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 8px 16px; align-items: center; }
+.lc-logo { justify-self: start; display: flex; align-items: center; gap: 10px; text-decoration: none; }
+.lc-logo svg { width: 30px; height: 24px; fill: var(--logo); }
+.lc-logo b { font-family: var(--f-display); font-weight: 600; font-size: 18px; letter-spacing: 2px; color: var(--titular); }
+.lc-donde { display: flex; align-items: center; gap: 28px; }
+.lc-donde > * { font-size: 15.5px; font-weight: 600; line-height: 1.4; padding: 6px 1px 4px; border-bottom: 2px solid transparent; color: var(--suave); text-decoration: none; white-space: nowrap; }
+.lc-donde a:hover { color: var(--titular); border-bottom-color: var(--linea); }
+.lc-donde [aria-current="page"] { color: var(--titular); border-bottom-color: var(--titular); }
+.lc-donde.sola [aria-current="page"] { border-bottom-color: transparent; }   /* con una sola herramienta no hay nada que distinguir */
+.lc-asesor { justify-self: end; display: inline-flex; align-items: center; gap: 8px; min-height: 42px; padding: 0 18px; border-radius: var(--radio); background: var(--asesor); color: #FFFFFF; font-size: 15px; font-weight: 700; text-decoration: none; white-space: nowrap; box-shadow: 0 4px 12px rgba(189, 86, 27, .30); }
+.lc-asesor:hover { background: var(--asesor-hover); }
+.lc-asesor svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+/* ---------- Página ---------- */
+.lc-main { max-width: 1200px; margin: 0 auto; padding: 26px 24px 120px; }
+.lc-h1 { font: 600 clamp(30px, 4.4vw, 46px)/1.12 var(--f-display); color: var(--titular); margin: 0; text-wrap: balance; }
+.lc-dos .lc-h1 { max-width: 13.5em; }   /* el titular parte por su propio ancho y no por el de la columna: dos líneas en el Lector y en SimulAcros (tres en el móvil, en los dos) */
+.lc-h2 { font: 600 24px/1.25 var(--f-display); color: var(--titular); margin: 0; text-wrap: balance; }
+.lc-h3 { font: 600 16px/1.3 var(--f-cuerpo); color: var(--titular); margin: 0; }
+.lc-eti { font-size: 16px; font-weight: 600; color: var(--tinta); }
+.lc-dos .lc-eti { white-space: nowrap; }   /* la frase de nombre va siempre en una línea, en el Lector y en SimulAcros */
+.lc-txt { font-size: 17px; line-height: 1.6; margin: 0; max-width: 62ch; }
+.lc-nota { font-size: 14px; margin: 0; }
+.lc-pie { font-size: 13px; line-height: 1.5; margin: 0; opacity: .9; max-width: 90ch; }
+.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pos { color: var(--verde); } .neg { color: var(--acento); }
+.lc-col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.lc-fila { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.lc-entre { justify-content: space-between; }
+.lc-ico { width: 22px; height: 22px; flex-shrink: 0; fill: none; stroke: var(--tinta); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+/* ---------- Botones, píldoras y campos (los de SimulAcros, con las esquinas de 8 px) ---------- */
+.lc-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 48px; padding: 0 24px; border-radius: var(--radio); background: var(--boton-primario-fondo); color: var(--boton-primario-texto); font-weight: 700; font-size: 16px; text-decoration: none; border: 0; cursor: pointer; }
+.lc-btn:hover { background: var(--boton-primario-hover); }
+.lc-btn.borde { background: transparent; color: var(--tinta); border: 1.5px solid var(--tinta); }
+.lc-btn.borde:hover { background: var(--circulo); }
+.lc-btn.area { background: transparent; color: var(--acento); border: 1.5px solid var(--acento); }   /* el de entrar en el Área: naranja, sin relleno (el relleno naranja es para lo que lleva a un asesor) */
+.lc-btn.area:hover { background: var(--circulo); }
+.lc-btn.naranja { background: var(--asesor); color: #FFFFFF; }   /* relleno naranja: lo que lleva a un asesor */
+.lc-btn.naranja:hover { background: var(--asesor-hover); }
+.lc-btn:disabled { opacity: .45; cursor: default; }
+.lc-btn.peq { min-height: 38px; padding: 0 14px; font-size: 14px; }
+.lc-btn.ancho { width: 100%; }
+.lc-enlace { background: none; border: 0; padding: 6px 0; font-size: 14px; font-weight: 600; color: var(--acento); cursor: pointer; text-decoration: underline; }
+.lc-chip { min-height: 36px; padding: 0 14px; border-radius: 18px; border: 1.5px solid var(--tinta); background: transparent; color: var(--tinta); font-size: 13px; font-weight: 700; cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lc-chip[aria-pressed="true"] { background: var(--tinta); color: var(--fondo); }
+.lc-chip.suave { border-color: var(--linea); font-weight: 600; color: var(--suave); }
+.lc-chip.suave:hover { border-color: var(--tinta); color: var(--tinta); }
+.lc-fuente { display: inline-block; font-size: 12px; font-weight: 600; padding: 3px 10px; border-radius: 12px; white-space: nowrap; }
+.lc-fuente.impreso { background: var(--ok-fondo); color: var(--ok-texto); }
+.lc-fuente.sumado { border: 1px solid var(--linea); color: var(--suave); }
+.lc-fuente.calc { border: 1px solid var(--ambar); color: var(--ambar); }
+.lc-campos { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px 16px; }
+.lc-campo { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.lc-campo > span { font-size: 13px; font-weight: 600; color: var(--titular); }
+select, input[type="text"] { min-height: 44px; width: 100%; min-width: 0; border-radius: var(--radio); border: 1.5px solid var(--linea); padding: 0 12px; background: var(--fondo); color: var(--titular); }
+select { appearance: none; -webkit-appearance: none; padding-right: 34px; cursor: pointer; background-image: linear-gradient(45deg, transparent 50%, var(--tinta) 50%), linear-gradient(135deg, var(--tinta) 50%, transparent 50%); background-position: calc(100% - 18px) 54%, calc(100% - 12px) 54%; background-size: 6px 6px; background-repeat: no-repeat; }
+select:hover, input[type="text"]:hover { border-color: var(--tinta); }
+.lc-marca { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 7px 0; cursor: pointer; border-bottom: 1px solid var(--linea); }
+.lc-marca input { appearance: none; -webkit-appearance: none; width: 22px; height: 22px; margin: 0; border-radius: 5px; border: 1.5px solid var(--tinta); background: transparent; cursor: pointer; display: grid; place-content: center; }
+.lc-marca input:checked { background: var(--tinta); }
+.lc-marca input:checked::after { content: ''; width: 11px; height: 6px; border-left: 2.2px solid var(--fondo); border-bottom: 2.2px solid var(--fondo); transform: translateY(-1.5px) rotate(-45deg); }
+.lc-aviso { background: var(--franja-fondo); border: 1px solid var(--franja-linea); color: var(--franja-texto); border-radius: var(--radio); padding: 10px 14px; font-size: 14px; font-weight: 500; margin: 0; }
+
+/* ---------- Entrada (sin informe): dos columnas. Arriba solo lo fundamental, para que se vea entero sin bajar:
+   titular, frase y tres garantías de una línea a la izquierda; la zona de subida a la derecha. Lo demás, debajo. ---------- */
+.lc-dos { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); grid-template-areas: "t b" "a b"; grid-template-rows: auto 1fr; gap: 26px 48px; align-items: stretch; }
+/* Las dos columnas acaban a la misma altura: a la izquierda las garantías se apoyan abajo; a la derecha, la frase del cliente.
+   Es la misma armadura en el Lector de Informes y en SimulAcros, para que al pasar de uno a otro cada bloque quede en su sitio. */
+.lc-dos > .t { grid-area: t; align-self: start; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.lc-dos > .a { grid-area: a; align-self: end; min-width: 0; }
+.lc-dos > .b { grid-area: b; min-width: 0; width: 100%; max-width: 520px; justify-self: end; display: flex; flex-direction: column; justify-content: space-between; gap: 14px; }
+/* las tres garantías: en fila, cada una con su icono en un círculo y, debajo, su frase en negrita, centrada con él; la primera va pegada
+   a la izquierda de la columna (bajo el titular) y la última a la derecha */
+.lc-garantias { list-style: none; margin: 0; padding: 0; display: flex; justify-content: space-between; gap: 14px 24px; }
+.lc-garantias li { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; font-size: 16px; line-height: 1.3; }
+.lc-garantias .circ { width: 48px; height: 48px; border-radius: 50%; background: var(--circulo); display: flex; align-items: center; justify-content: center; flex: none; }
+.lc-garantias .circ svg { width: 25px; height: 25px; }
+.lc-garantias strong { color: var(--titular); font-weight: 600; text-wrap: balance; max-width: 10em; }   /* cada frase parte en dos líneas, haya el ancho que haya */
+.lc-subir { border: 2px dashed var(--linea); border-radius: var(--radio); background: var(--panel); padding: 22px 26px; display: flex; flex-direction: column; align-items: center; gap: 14px; text-align: center; }
+.lc-subir.encima, body.soltando .lc-subir { border-color: var(--tinta); background: var(--circulo); }
+.lc-subir .circ { width: 64px; height: 64px; border-radius: 50%; background: var(--circulo); display: flex; align-items: center; justify-content: center; }
+.lc-subir .circ svg { width: 30px; height: 30px; fill: none; stroke: var(--acento); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.lc-progreso { font-size: 14px; font-weight: 600; color: var(--acento); overflow-wrap: anywhere; }
+.lc-progreso:empty { display: none; }
+.lc-elige { width: 100%; display: flex; flex-direction: column; align-items: center; gap: 6px; }   /* el botón y, pegado debajo, «o prueba con un informe de ejemplo» */
+.lc-elige .lc-progreso { margin-top: 6px; }
+/* si suben el informe fiscal de un exchange, el recuadro lo avisa: borde naranja seguido, el aviso y el botón que lleva a un asesor */
+.lc-subir.otro { border-style: solid; border-color: var(--acento); }   /* sin el círculo: así mide casi lo mismo que sin aviso y no deja hueco en la columna del titular */
+.lc-subir .lc-tit-otra { display: block; font-size: 20px; font-weight: 600; line-height: 1.3; color: var(--titular); text-wrap: balance; }   /* el icono va como la primera letra: si parte en dos líneas, sigue al principio */
+.lc-subir .lc-tit-otra svg { display: inline-block; width: 22px; height: 22px; margin-right: 8px; vertical-align: -4px; fill: none; stroke: var(--acento); stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.lc-subir.otro .lc-col > .lc-aviso-txt { max-width: 30em; font-size: 15px; line-height: 1.5; text-wrap: pretty; }   /* el texto llena el recuadro (la frase de siempre se estrecha; esta no) */
+/* quien ya es cliente: su pregunta y su frase y, pegado a ellas, el botón de entrar en su Área, siempre en la misma fila. En el ordenador ancho
+   el botón se estira hasta el borde del recuadro de subir; en el móvil, la pregunta y la frase parten en dos líneas para que el botón quepa al lado. */
+.lc-cliente { display: flex; align-items: center; gap: 12px 24px; padding-top: 4px; }
+.lc-cliente > div { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.lc-cliente strong { font: 600 20px/1.25 var(--f-display); color: var(--titular); }
+.lc-cliente span { font-size: 15px; line-height: 1.5; }
+.lc-cliente .lc-btn { flex: none; white-space: nowrap; }
+@media (min-width: 1080px) { .lc-cliente .lc-btn { flex: 1 0 auto; } }   /* en el ordenador ancho, el botón llega hasta el borde del recuadro de subir */
+/* «Cómo funciona»: los tres pasos, uno debajo de otro y con la misma armadura que la entrada: a la izquierda (bajo el titular) el
+   número y el nombre del paso; a la derecha (bajo el recuadro de subir) lo que hay que saber de él, como preguntas en negrita
+   con su respuesta debajo. El número sale del contador: es una lista ordenada y en el texto solo va el nombre del paso. */
+.lc-metodo { margin-top: 40px; border-top: 1px solid var(--linea); padding-top: 28px; display: flex; flex-direction: column; gap: 6px; }
+.lc-metodo > .lc-h2 { font-size: 26px; }
+.lc-etapas { list-style: none; margin: 0; padding: 0; counter-reset: etapa; display: flex; flex-direction: column; }
+.lc-etapas > li { counter-increment: etapa; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 0 40px; align-items: baseline; padding: 20px 0; }
+.lc-etapas > li + li { border-top: 1px solid var(--linea); }
+/* El número de cada paso va en un círculo de la marca y con la misma letra que el nombre: los dos se apoyan en la misma línea
+   de base (align-items: baseline) y miden lo mismo de alto, así que el círculo queda centrado con las mayúsculas del nombre.
+   El margen negativo es para que el círculo no cambie el alto del nombre: sobresale por arriba y por abajo de su línea. */
+.lc-etapa { display: flex; align-items: baseline; gap: 12px; margin: 0; font: 600 20px/1.25 var(--f-display); color: var(--titular); }
+.lc-etapa::before { content: counter(etapa); flex: none; width: 34px; height: 34px; margin-block: -8px; border-radius: 50%; background: var(--circulo); color: var(--acento); font: inherit; line-height: 34px; text-align: center; }
+.lc-etapa span { text-wrap: balance; }
+/* A la derecha, cada pregunta en su línea y la respuesta debajo */
+.lc-etapas .det { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-items: start; min-width: 0; }
+.lc-etapas p { margin: 0; font-size: 15px; line-height: 1.55; text-wrap: pretty; }
+.lc-etapas strong { font-weight: 600; color: var(--titular); }
+.lc-etapas p > strong:first-child { display: block; margin-bottom: 2px; font-size: 16px; line-height: 1.4; }
+@media (min-width: 1200px) {   /* con ancho de sobra, las preguntas de un paso van de dos en dos; la que queda sola ocupa todo el ancho */
+  .lc-etapas .det { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 36px; }
+  .lc-etapas .det p:last-child:nth-child(odd) { grid-column: 1 / -1; }
+}
+
+/* ---------- Resultado: las dos cifras arriba, como «Si el año acabara hoy…» ---------- */
+.lc-res { display: flex; flex-direction: column; gap: 28px; }
+.lc-res-cab { display: flex; flex-wrap: wrap; gap: 24px 48px; align-items: flex-end; }
+.lc-res-cab .tit { flex: 1 1 360px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.lc-res-cab .tit .frase { font-size: 17px; font-weight: 600; color: var(--titular); }
+.lc-grande { font: 600 clamp(44px, 6vw, 62px)/1.05 var(--f-display); color: var(--titular); font-variant-numeric: tabular-nums; }
+.lc-res-cab .tot { flex: 0 1 320px; min-width: 240px; display: flex; flex-direction: column; gap: 14px; border-left: 4px solid var(--acento); padding-left: 20px; }
+.lc-res-cab .tot div { display: flex; flex-direction: column; gap: 2px; font-size: 14px; }
+.lc-res-cab .tot b { font-size: 24px; color: var(--titular); font-variant-numeric: tabular-nums; }
+.lc-tabs { display: flex; gap: 6px; align-items: center; overflow-x: auto; scrollbar-width: none; padding: 2px 0 10px; border-bottom: 1px solid var(--linea); }
+.lc-tabs::-webkit-scrollbar { display: none; }
+.lc-tab { flex: none; min-height: 32px; padding: 0 12px; border-radius: 16px; border: 1px solid var(--linea); background: transparent; color: var(--titular); font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.lc-tab:hover { border-color: var(--tinta); }
+.lc-tab[aria-current="page"] { min-height: 40px; padding: 0 18px; border-radius: 20px; background: var(--titular); color: var(--fondo); border-color: var(--titular); font-size: 14.5px; font-weight: 700; }
+.lc-tab .corto { display: none; }
+.lc-seccion { display: flex; flex-direction: column; gap: 36px; min-width: 0; }
+.lc-bloque { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.lc-bloque > header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: baseline; justify-content: space-between; }
+.lc-bloque > header small { font-size: 14px; font-weight: 600; color: var(--acento); }
+/* «Para la renta»: arriba, junto a las cifras, el enlace a la guía que tenga puesta el panel */
+.lc-guia { display: flex; align-items: center; gap: 12px; margin: 0 0 -14px; font-size: 15px; line-height: 1.4; }
+.lc-guia .circ { width: 40px; height: 40px; border-radius: 50%; background: var(--circulo); display: flex; align-items: center; justify-content: center; flex: none; }
+.lc-guia .circ svg { width: 21px; height: 21px; fill: none; stroke: var(--acento); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.lc-guia a { color: var(--acento); font-weight: 600; text-underline-offset: 3px; }
+
+/* Tablas: sobre el fondo, solo con líneas. En el móvil, cada fila se pliega en nombre + cifra y debajo lo demás. */
+.lc-scroll { overflow-x: auto; }
+.lc-tabla { border-collapse: collapse; width: 100%; font-size: 15px; }
+.lc-tabla th { text-align: left; font-size: 13px; font-weight: 600; opacity: .85; padding: 8px 12px; border-bottom: 1px solid var(--linea); white-space: nowrap; }
+.lc-tabla td { padding: 10px 12px; border-bottom: 1px solid var(--linea); vertical-align: top; }
+.lc-tabla th:first-child, .lc-tabla td:first-child { padding-left: 0; }
+.lc-tabla th:last-child, .lc-tabla td:last-child { padding-right: 0; }
+.lc-tabla .d { text-align: right; }
+.lc-tabla td.pri { color: var(--titular); font-weight: 600; }
+.lc-tabla td.pri span { font-weight: 400; color: var(--suave); }
+.lc-tabla tr.total td { font-weight: 700; color: var(--titular); }
+.lc-tabla td.pos { color: var(--verde); } .lc-tabla td.neg { color: var(--acento); }
+.lc-tabla tr.total td.pos { color: var(--verde); } .lc-tabla tr.total td.neg { color: var(--acento); }
+.lc-tabla tr.corte td { border-bottom: 1.5px solid var(--titular); }
+.lc-tabla td.solo-m { display: none; }
+.lc-par { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 14px; font-size: 13.5px; }
+.lc-tabla .casilla { font: 600 22px/1.1 var(--f-display); color: var(--titular); white-space: nowrap; }
+.lc-barra { height: 10px; border-radius: 5px; min-width: 2px; }
+.lc-barra.pos { background: var(--barra-pos); } .lc-barra.neg { background: var(--barra-neg); }
+.lc-datos { display: flex; flex-direction: column; }
+.lc-dato { display: grid; grid-template-columns: minmax(0, 240px) minmax(0, 1fr); gap: 4px 24px; padding: 12px 0; border-bottom: 1px solid var(--linea); }
+.lc-dato b { color: var(--titular); font-weight: 600; }
+.lc-estado { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 700; white-space: nowrap; }
+.lc-estado.ok { color: var(--verde); } .lc-estado.ojo { color: var(--ambar); }
+.lc-cifras { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 48px; align-items: start; }
+.lc-cifras .sel { position: sticky; top: 20px; }
+.lc-grupo { display: flex; flex-direction: column; margin-bottom: 22px; }
+.lc-grupo > header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; padding-bottom: 6px; border-bottom: 1.5px solid var(--titular); }
+.lc-sigue { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; justify-content: space-between; border-top: 1px solid var(--linea); padding-top: 24px; }
+
+
+@media (min-width: 1001px) {      /* En ordenador, todo un punto más compacto (misma regla que SimulAcros) */
+  body { font-size: 14.5px; }
+  .lc-cab-in { padding: 16px 24px 0; } .lc-logo b { font-size: 16px; } .lc-donde > * { font-size: 14.5px; }
+  .lc-asesor { min-height: 36px; padding: 0 16px; font-size: 14px; }
+  .lc-main { padding: 22px 24px 110px; }
+  .lc-h2 { font-size: 21px; } .lc-txt { font-size: 15px; }
+  .lc-btn { min-height: 42px; padding: 0 20px; font-size: 14.5px; } .lc-btn.peq { min-height: 34px; font-size: 13.5px; }
+  select, input[type="text"] { min-height: 40px; }
+  .lc-grande { font-size: clamp(36px, 4vw, 50px); } .lc-res-cab .tot b { font-size: 21px; }
+  .lc-tabla { font-size: 14px; } .lc-tabla td { padding: 8px 12px; }
+  .lc-etapas p { font-size: 14px; } .lc-etapa { font-size: 19px; } .lc-metodo > .lc-h2 { font-size: 25px; }
+  .lc-cliente strong { font-size: 19px; } .lc-cliente span { font-size: 14.5px; }
+}
+@media (min-width: 861px) and (max-width: 1199px) {   /* con las dos columnas más estrechas, el titular encoge en la misma proporción que su columna */
+  .lc-h1 { font-size: calc((100vw - 96px) * 0.04168); }
+  .lc-dos .lc-eti { font-size: max(11.5px, calc((100vw - 96px) * 0.01449)); }   /* y la frase de nombre, igual: sigue en una línea */
+  .lc-garantias li { font-size: max(12px, calc((100vw - 96px) * 0.01449)); } .lc-garantias { gap: 14px 16px; }   /* y las garantías, para que sus frases partan igual */
+  .lc-subir { padding-left: 12px; padding-right: 12px; }   /* y el recuadro deja más sitio a su frase, para que siga en una línea */
+}
+@media (min-width: 861px) and (max-width: 1050px) { .lc-subir .lc-col > span:last-child { max-width: 17em; text-wrap: balance; } }
+@media (min-width: 861px) and (max-width: 1000px) { .lc-dos .lc-txt { min-height: 4.8em; } }   /* ahí la entrada de SimulAcros va en tres líneas: la del Lector reserva las mismas, para que el recuadro mida igual en las dos */
+@media (min-width: 861px) and (max-width: 1079px) {   /* con las dos columnas estrechas, la fila de quien ya es cliente no cabe junto al recuadro: pasa a una fila propia
+     bajo las dos columnas, a la derecha (debajo del recuadro), y el recuadro llega hasta las garantías. Así no queda un hueco en la columna del titular. */
+  .lc-dos { grid-template-areas: "t s" "a s" "c c"; grid-template-rows: auto 1fr auto; }
+  .lc-dos > .b { display: contents; }
+  .lc-dos > .b > .lc-subir { grid-area: s; justify-content: center; }
+  .lc-dos > .b > .lc-cliente { grid-area: c; justify-self: center; margin-top: -12px; padding-top: 0; }   /* centrada: el espacio libre se reparte a los dos lados */
+  .lc-dos > .b > .lc-aviso { grid-area: c; }
+}   /* con dos columnas muy estrechas, la frase del recuadro va en dos líneas, como en el móvil */
+@media (min-width: 761px) and (max-width: 860px) {   /* en la tableta de pie, la entrada reserva sus dos líneas, y el titular llena el ancho (en dos líneas) */
+  .lc-dos .lc-txt { min-height: 3.2em; }
+  .lc-dos .lc-h1 { font-size: min(56px, calc((100vw - 48px) / 13.8)); }
+}
+@media (max-width: 860px) {
+  .lc-etapas > li { display: block; } .lc-etapas .det { padding: 12px 0 0 46px; }
+  .lc-cliente { justify-content: center; }   /* con una sola columna, la fila del cliente va centrada: el espacio libre se reparte a los dos lados */   /* con una sola columna, lo de cada paso va debajo de su nombre, alineado con él */
+  .lc-cifras { grid-template-columns: minmax(0, 1fr); gap: 28px; } .lc-cifras .sel { position: static; order: -1; }
+  .lc-dos { grid-template-columns: minmax(0, 1fr); grid-template-areas: "t" "b" "a"; grid-template-rows: none; } .lc-dos > .b { max-width: none; }   /* en el móvil, subir el informe va justo bajo el titular */
+}
+@media (max-width: 760px) {
+  .lc-cab-in { padding: 12px 16px 0; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; }
+  /* en el móvil las dos herramientas bajan a su línea, a todo el ancho, como dos pestañas */
+  .lc-donde { order: 3; grid-column: 1 / -1; gap: 0; border-bottom: 1px solid var(--linea); }
+  .lc-donde > * { flex: 1 1 0; text-align: center; font-size: 14.5px; padding: 9px 4px 8px; margin-bottom: -1px; }
+  .lc-donde.sola { border-bottom: 0; } .lc-donde.sola > * { flex: none; text-align: left; padding: 2px 0; }
+  .lc-asesor { min-height: 38px; padding: 0 12px; font-size: 14px; }
+  .lc-main { padding: 16px 16px 120px; }
+  .lc-dos { gap: 18px; } .lc-cliente { padding-top: 0; } .lc-subir { padding: 18px 16px; gap: 10px; } .lc-subir .circ { width: 52px; height: 52px; } .lc-subir .circ svg { width: 24px; height: 24px; }
+  .lc-h1 { font-size: clamp(24px, 7.4vw, 30px); } .lc-txt { font-size: 16px; line-height: 1.5; }   /* el titular largo no debe sacar de la pantalla el botón de subir */
+  .lc-dos .lc-h1 { font-size: min(56px, calc((100vw - 32px) / 13.8)); }   /* con una sola columna, el titular llena el ancho, en dos líneas */
+  .lc-dos .lc-eti { display: none; }   /* el nombre ya va arriba, en las dos pestañas */
+  /* en el móvil, la frase de entrada reserva sus líneas (dos, tres o cuatro según el ancho) y la del recuadro va siempre en dos: así el recuadro de subir
+     queda a la misma altura y con el mismo alto en el Lector de Informes y en SimulAcros, aunque sus textos no midan igual */
+  .lc-dos .lc-txt { min-height: 3em; } .lc-subir .lc-col > span:last-child { max-width: 17em; text-wrap: balance; }
+  .lc-res-cab .tot { flex-basis: 100%; }
+  .lc-tab .largo { display: none; } .lc-tab .corto { display: inline; }
+  .lc-tab[aria-current="page"] .largo { display: inline; } .lc-tab[aria-current="page"] .corto { display: none; }
+  .lc-dato { grid-template-columns: minmax(0, 1fr); }
+  .lc-tabla.adapta thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .lc-tabla.adapta, .lc-tabla.adapta tbody { display: block; }
+  .lc-tabla.adapta tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 12px; padding: 12px 0; border-bottom: 1px solid var(--linea); }
+  .lc-tabla.adapta td { display: block; border: 0; padding: 0; text-align: left; }
+  .lc-tabla.adapta tr.corte { border-bottom: 1.5px solid var(--titular); }
+  .lc-tabla.adapta tr.corte td { border-bottom: 0; }
+  .lc-tabla.adapta td.pri { grid-column: 1; grid-row: 1; }
+  .lc-tabla.adapta td.res { grid-column: 2; grid-row: 1; text-align: right; }
+  .lc-tabla.adapta td.sec { grid-column: 1 / -1; display: flex; justify-content: space-between; gap: 12px; font-size: 13.5px; }
+  .lc-tabla.adapta td.sec::before { content: attr(data-e); opacity: .85; flex: none; }
+  .lc-tabla.adapta td.sec:empty, .lc-tabla.adapta td.no-m { display: none; }
+  .lc-tabla.adapta td.ancha, .lc-tabla.adapta td.solo-m { grid-column: 1 / -1; }
+  .lc-tabla.adapta td.solo-m { display: block; }
+}
+@media (max-width: 560px) {      /* en el móvil, las garantías una debajo de otra, con su icono a la izquierda */
+  .lc-dos .lc-txt { min-height: 4.5em; }
+  .lc-garantias { flex-direction: column; gap: 12px; } .lc-garantias li { flex-direction: row; align-items: center; text-align: left; gap: 12px; } .lc-garantias strong { max-width: none; } .lc-garantias .circ { width: 42px; height: 42px; } .lc-garantias .circ svg { width: 22px; height: 22px; }
+  .lc-cliente strong { font-size: 19px; }
+  .lc-cliente { gap: 10px 14px; }
+  .lc-cliente .lc-btn { flex: 1 0 auto; max-width: 260px; padding: 0 16px; font-size: 15px; }   /* el botón llega hasta el borde, como en el ordenador */
+}
+@media (max-width: 480px) {   /* en el móvil, el titular en tres líneas en las dos páginas (el del Lector no cabe en dos sin achicar la letra), llenando el ancho, y «mis criptomonedas» sin partir */
+  .lc-dos .lc-h1 { font-size: min(42px, calc((100vw - 32px) / 9.8)); max-width: 9.6em; } .lc-h1 .nw { white-space: nowrap; }
+}
+@media (max-width: 440px) {   /* en los móviles donde la pregunta del cliente no cabe en una línea: «¿Ya eres cliente / de Acros?» y la frase, en dos líneas cada una, iguales en las dos páginas */
+  .lc-cliente strong { max-width: 8.5em; text-wrap: balance; } .lc-cliente span { max-width: 9em; text-wrap: balance; }
+}
+@media (max-width: 374px) { .lc-dos .lc-txt { min-height: 6em; } }   /* en los móviles más estrechos, cuatro líneas */
+@media (max-width: 359px) { .lc-asesor svg { display: none; } .lc-asesor { padding: 0 10px; font-size: 13.5px; } }   /* en pantallas muy estrechas, el botón sin icono para que quepa junto al logo */
+
+/* ---------- Dentro del panel: «Para la renta», con la cabecera del panel (Acros 8, 08/12) ---------- */
+.lc-pcab { max-width: 1200px; margin: 0 auto; padding: 22px 24px 4px; }
+.lc-pcab .volver { font: inherit; font-size: 14px; font-weight: 600; color: var(--tinta); background: none; border: 0; padding: 0; cursor: pointer; }
+.lc-pcab h1 { font-family: var(--f-display); font-weight: 600; font-size: 30px; line-height: 1.2; color: var(--titular); margin: 12px 0 2px; }
+.lc-pcab p { margin: 0; font-size: 14.5px; color: var(--suave); }
+.lc-tag { display: inline-block; font-family: var(--f-cuerpo); font-size: 11.5px; font-weight: 700; padding: 1px 8px; border-radius: 999px; background: var(--franja-fondo); color: var(--franja-texto); margin-left: 8px; vertical-align: middle; white-space: nowrap; }
+.lc-cargando { max-width: 1200px; margin: 40px auto; padding: 0 24px; font-size: 15px; color: var(--suave); }
